@@ -552,7 +552,7 @@ public final class MainActivity extends Activity {
                 getString(R.string.pref_enable_title),
                 getString(R.string.pref_enable_desc),
                 Prefs.isEnabled(prefs),
-                checked -> Prefs.setEnabled(prefs, checked)));
+                checked -> Prefs.setEnabled(this, prefs, checked)));
 
         View divider = new View(this);
         divider.setBackgroundColor(getColor(R.color.glass_card_inner_divider));
@@ -566,7 +566,7 @@ public final class MainActivity extends Activity {
                 getString(R.string.pref_all_sensor_title),
                 getString(R.string.pref_all_sensor_desc),
                 Prefs.isIncludeAllSensor(prefs),
-                checked -> Prefs.setIncludeAllSensor(prefs, checked)));
+                checked -> Prefs.setIncludeAllSensor(this, prefs, checked)));
 
         header.addView(coreCard, matchWrap(dp(8)));
 
@@ -1231,7 +1231,7 @@ public final class MainActivity extends Activity {
                 } else {
                     blacklist.remove(entry.packageName);
                 }
-                Prefs.setBlacklist(prefs, blacklist);
+                Prefs.setBlacklist(MainActivity.this, prefs, blacklist);
                 vh.container.setBackground(makeGlassRowDrawable(nowExcluded));
                 updateCountChips();
                 mainHandler.postDelayed(() -> {

@@ -1,11 +1,22 @@
 package io.github.hyperos.truerotationlock;
 
 import android.content.ComponentName;
+import android.content.ContentProvider;
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
-import android.os.SystemClock;
+import android.content.pm.PackageManager;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.Process;
+import android.provider.Settings;
 import android.view.Surface;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
@@ -13,7 +24,6 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
@@ -21,13 +31,14 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * True Rotation Lock Xposed module entry (system_server only).
  *
- * Hooks DisplayRotation & ActivityTaskSupervisor inside "android" (system_server):
- * 1. Never injects into game or third-party app processes.
+ * Hooks DisplayRotation, ActivityTaskSupervisor, and ContentProvider.call inside "android":
+ * 1. Uses a secured SettingsProvider bridge + Settings.Global JSON persistence
+ *    (zero dependency on deprecated XSharedPreferences / MODE_WORLD_READABLE).
  * 2. Keeps global mUserRotation locked to portrait (ROTATION_0) so landscape never leaks
  *    to Launcher, recents-switched apps, or freeform windows expanded to fullscreen.
  * 3. When system rotation lock is ON:
- *    - SENSOR_LANDSCAPE apps (games / landscape video): adopt current 90°/270° sensor pose
- *      on entry from portrait, then stay strictly locked with no 180° flip.
+ *    - SENSOR_LANDSCAPE apps: adopt current 90°/270° sensor pose on entry from portrait,
+ *      then stay strictly locked with no 180° flip.
  *    - Normal apps where user enabled rotation lock while in landscape: marked per-package
  *      as landscape-locked until rotation lock is turned OFF or task is removed from recents,
  *      following the exact same entry-pose & lock behavior without infecting other apps.
@@ -38,13 +49,13 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
     private static final String TAG = "TrueRotationLock";
     private static final int USER_ROTATION_FREE = 0;
     private static final int USER_ROTATION_LOCKED = 1;
-    private static final long PREFS_RELOAD_MIN_INTERVAL_MS = 200L;
+    private static final int PER_USER_RANGE = 100000;
 
-    private static volatile XSharedPreferences sPrefs;
-    private static volatile long sLastPrefsCheckMs = 0L;
+    private static volatile boolean sConfigLoaded = false;
     private static volatile boolean sEnabled = true;
     private static volatile boolean sIncludeAllSensor = false;
     private static volatile Set<String> sBlacklist = Collections.emptySet();
+    private static volatile long sUpdatedAt = 0L;
 
     /**
      * Packages that were manually locked while in landscape (for flexible/normal apps).
@@ -59,55 +70,172 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
         if (!"android".equals(lpparam.packageName)) {
             return;
         }
-        initPrefs();
+        hookConfigBridge();
         hookDisplayRotation(lpparam.classLoader);
         hookTaskRemoval(lpparam.classLoader);
         XposedBridge.log(TAG + ": initialized in system_server");
     }
 
-    private static void initPrefs() {
+    // ==================== Zero-Deprecation Config Bridge & Persistence ====================
+
+    private static void hookConfigBridge() {
         try {
-            XSharedPreferences xsp = new XSharedPreferences(Prefs.PACKAGE_NAME, Prefs.PREFS_NAME);
-            xsp.makeWorldReadable();
-            sPrefs = xsp;
-            reloadPrefsLocked(true);
+            XposedHelpers.findAndHookMethod(
+                    ContentProvider.class,
+                    "call",
+                    String.class,
+                    String.class,
+                    String.class,
+                    Bundle.class,
+                    new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            String method = (String) param.args[1];
+                            if (!Prefs.BRIDGE_METHOD.equals(method)) {
+                                return;
+                            }
+                            String authority = (String) param.args[0];
+                            if (!Prefs.BRIDGE_AUTHORITY.equals(authority)) {
+                                return;
+                            }
+                            ContentProvider cp = (ContentProvider) param.thisObject;
+                            Context ctx = cp.getContext();
+                            if (ctx == null || !isCallerAuthorized(ctx)) {
+                                return;
+                            }
+                            String action = (String) param.args[2];
+                            Bundle extras = (Bundle) param.args[3];
+                            Bundle reply = handleBridgeCall(ctx, action, extras);
+                            param.setResult(reply);
+                        }
+                    });
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": initPrefs failed: " + t);
+            XposedBridge.log(TAG + ": hookConfigBridge failed: " + t);
         }
     }
 
-    private static void refreshPrefsIfNeeded() {
-        long now = SystemClock.uptimeMillis();
-        if (now - sLastPrefsCheckMs < PREFS_RELOAD_MIN_INTERVAL_MS) {
-            return;
+    private static boolean isCallerAuthorized(Context ctx) {
+        int callingUid = Binder.getCallingUid();
+        if (callingUid == Process.SYSTEM_UID || callingUid == Process.ROOT_UID) {
+            return true;
         }
+        long token = Binder.clearCallingIdentity();
+        try {
+            PackageManager pm = ctx.getPackageManager();
+            if (pm == null) return false;
+            int moduleUid = pm.getPackageUid(Prefs.PACKAGE_NAME, 0);
+            return (callingUid % PER_USER_RANGE) == (moduleUid % PER_USER_RANGE);
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            Binder.restoreCallingIdentity(token);
+        }
+    }
+
+    private static synchronized Bundle handleBridgeCall(Context ctx, String action, Bundle extras) {
+        ensureConfigLoadedFromContext(ctx);
+
+        if (Prefs.ACTION_PUSH.equals(action) && extras != null) {
+            applyConfigFromBundle(extras);
+            persistConfig(ctx);
+        } else if (Prefs.ACTION_PING.equals(action) && extras != null) {
+            long clientUpdated = extras.getLong(Prefs.EXTRA_UPDATED_AT, 0L);
+            if (clientUpdated > sUpdatedAt) {
+                applyConfigFromBundle(extras);
+                persistConfig(ctx);
+            }
+        }
+
+        Bundle reply = new Bundle();
+        reply.putBoolean(Prefs.EXTRA_ACTIVE, true);
+        reply.putBoolean(Prefs.EXTRA_ENABLED, sEnabled);
+        reply.putBoolean(Prefs.EXTRA_INCLUDE_ALL_SENSOR, sIncludeAllSensor);
+        reply.putStringArrayList(Prefs.EXTRA_BLACKLIST, new ArrayList<>(sBlacklist));
+        reply.putLong(Prefs.EXTRA_UPDATED_AT, sUpdatedAt);
+        return reply;
+    }
+
+    private static void applyConfigFromBundle(Bundle extras) {
+        sEnabled = extras.getBoolean(Prefs.EXTRA_ENABLED, true);
+        sIncludeAllSensor = extras.getBoolean(Prefs.EXTRA_INCLUDE_ALL_SENSOR, false);
+        ArrayList<String> list = extras.getStringArrayList(Prefs.EXTRA_BLACKLIST);
+        sBlacklist = list == null
+                ? Collections.emptySet()
+                : Collections.unmodifiableSet(new HashSet<>(list));
+        long ts = extras.getLong(Prefs.EXTRA_UPDATED_AT, System.currentTimeMillis());
+        sUpdatedAt = ts > 0L ? ts : System.currentTimeMillis();
+        sConfigLoaded = true;
+    }
+
+    private static void ensureConfigLoaded(Object displayRotation) {
+        if (sConfigLoaded) return;
+        Object ctxObj = getObjectFieldSafe(displayRotation, "mContext");
+        if (ctxObj instanceof Context) {
+            ensureConfigLoadedFromContext((Context) ctxObj);
+        }
+    }
+
+    private static void ensureConfigLoadedFromContext(Context ctx) {
+        if (sConfigLoaded || ctx == null) return;
         synchronized (RotationLockHook.class) {
-            now = SystemClock.uptimeMillis();
-            if (now - sLastPrefsCheckMs < PREFS_RELOAD_MIN_INTERVAL_MS) {
-                return;
+            if (sConfigLoaded) return;
+            long token = Binder.clearCallingIdentity();
+            try {
+                ContentResolver cr = ctx.getContentResolver();
+                if (cr == null) return;
+                String jsonStr = Settings.Global.getString(cr, Prefs.SETTINGS_GLOBAL_KEY);
+                if (jsonStr != null && !jsonStr.isEmpty()) {
+                    JSONObject obj = new JSONObject(jsonStr);
+                    sEnabled = obj.optBoolean(Prefs.KEY_ENABLED, true);
+                    sIncludeAllSensor = obj.optBoolean(Prefs.KEY_INCLUDE_ALL_SENSOR, false);
+                    sUpdatedAt = obj.optLong(Prefs.KEY_UPDATED_AT, 0L);
+                    JSONArray arr = obj.optJSONArray(Prefs.KEY_BLACKLIST);
+                    if (arr != null) {
+                        Set<String> set = new HashSet<>(arr.length());
+                        for (int i = 0; i < arr.length(); i++) {
+                            String pkg = arr.optString(i, null);
+                            if (pkg != null && !pkg.isEmpty()) {
+                                set.add(pkg);
+                            }
+                        }
+                        sBlacklist = Collections.unmodifiableSet(set);
+                    } else {
+                        sBlacklist = Collections.emptySet();
+                    }
+                }
+                sConfigLoaded = true;
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + ": load config failed: " + t);
+            } finally {
+                Binder.restoreCallingIdentity(token);
             }
-            sLastPrefsCheckMs = now;
-            reloadPrefsLocked(false);
         }
     }
 
-    private static void reloadPrefsLocked(boolean force) {
-        XSharedPreferences xsp = sPrefs;
-        if (xsp == null) return;
+    private static void persistConfig(Context ctx) {
+        if (ctx == null) return;
+        long token = Binder.clearCallingIdentity();
         try {
-            if (force || xsp.hasFileChanged()) {
-                xsp.reload();
-                sEnabled = xsp.getBoolean(Prefs.KEY_ENABLED, true);
-                sIncludeAllSensor = xsp.getBoolean(Prefs.KEY_INCLUDE_ALL_SENSOR, false);
-                Set<String> raw = xsp.getStringSet(Prefs.KEY_BLACKLIST, Collections.emptySet());
-                sBlacklist = raw == null
-                        ? Collections.emptySet()
-                        : Collections.unmodifiableSet(new HashSet<>(raw));
+            ContentResolver cr = ctx.getContentResolver();
+            if (cr == null) return;
+            JSONObject obj = new JSONObject();
+            obj.put(Prefs.KEY_ENABLED, sEnabled);
+            obj.put(Prefs.KEY_INCLUDE_ALL_SENSOR, sIncludeAllSensor);
+            obj.put(Prefs.KEY_UPDATED_AT, sUpdatedAt);
+            JSONArray arr = new JSONArray();
+            for (String pkg : sBlacklist) {
+                arr.put(pkg);
             }
+            obj.put(Prefs.KEY_BLACKLIST, arr);
+            Settings.Global.putString(cr, Prefs.SETTINGS_GLOBAL_KEY, obj.toString());
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": reloadPrefs failed: " + t);
+            XposedBridge.log(TAG + ": persist config failed: " + t);
+        } finally {
+            Binder.restoreCallingIdentity(token);
         }
     }
+
+    // ==================== DisplayRotation Hooks ====================
 
     private static void hookDisplayRotation(ClassLoader cl) {
         Class<?> drClass = XposedHelpers.findClassIfExists("com.android.server.wm.DisplayRotation", cl);
@@ -126,15 +254,10 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
 
                 int mode = (Integer) param.args[0];
                 if (mode != USER_ROTATION_LOCKED) {
-                    // Do NOT clear sManualLandscapePackages here yet!
-                    // On HyperOS/Android, setUserRotation(FREE) writes Settings asynchronously
-                    // while mUserRotationMode in memory is still LOCKED for a few milliseconds.
-                    // Clearing early causes an intermediate rotationForOrientation() call to see
-                    // LOCKED + no manual entry -> flashes back to portrait before snapping back to landscape.
                     return;
                 }
 
-                refreshPrefsIfNeeded();
+                ensureConfigLoaded(param.thisObject);
                 if (!sEnabled) return;
 
                 int currentRot = getIntFieldSafe(param.thisObject, "mRotation", Surface.ROTATION_0);
@@ -160,8 +283,6 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
             protected void afterHookedMethod(MethodHookParam param) {
                 if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) return;
                 if (!isDefaultDisplay(param.thisObject)) return;
-                // Only clear if this call was explicitly unlocking (FREE) AND in-memory mode is now FREE.
-                // Never clear during a LOCKED call while in-memory mode is still asynchronously FREE!
                 int reqMode = (Integer) param.args[0];
                 int curMode = getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE);
                 if (reqMode == USER_ROTATION_FREE && curMode == USER_ROTATION_FREE) {
@@ -192,7 +313,7 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
                     sManualLandscapePackages.clear();
                 } else if (oldMode == USER_ROTATION_FREE && newMode == USER_ROTATION_LOCKED) {
                     // Fallback capture if lock was toggled directly via Settings (bypassing setUserRotation)
-                    refreshPrefsIfNeeded();
+                    ensureConfigLoaded(param.thisObject);
                     if (!sEnabled) return;
                     int currentRot = getIntFieldSafe(param.thisObject, "mRotation", Surface.ROTATION_0);
                     if (isLandscapeOrSeascape(param.thisObject, currentRot)) {
@@ -225,7 +346,7 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         if (!isDefaultDisplay(param.thisObject)) return;
 
-                        refreshPrefsIfNeeded();
+                        ensureConfigLoaded(param.thisObject);
                         if (!sEnabled) return;
 
                         int userMode = getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE);
@@ -438,22 +559,18 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
             Object dc = XposedHelpers.getObjectField(displayRotation, "mDisplayContent");
             if (dc == null) return null;
 
-            // 1. Best source on HyperOS / Android 14-17: orientation source app (ignores freeform)
             Object ar = callNoArgSafe(dc, "getLastOrientationSourceApp");
             if (ar != null && !isFreeform(ar)) return ar;
 
-            // 2. Fallback: top running activity excluding freeform windows
             ar = callNoArgSafe(dc, "topRunningActivityExcludeFreeform");
             if (ar != null && !isFreeform(ar)) return ar;
 
-            // 3. Fallback: walk getLastOrientationSource()
             Object src = callNoArgSafe(dc, "getLastOrientationSource");
             if (src != null) {
                 Object asAr = callNoArgSafe(src, "asActivityRecord");
                 if (asAr != null && !isFreeform(asAr)) return asAr;
             }
 
-            // 4. Final fallback: focusedApp / topRunningActivity
             Object focused = getObjectFieldSafe(dc, "mFocusedApp");
             if (focused != null && !isFreeform(focused)) return focused;
 
