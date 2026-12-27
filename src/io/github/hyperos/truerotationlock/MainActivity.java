@@ -58,7 +58,7 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final String PERM_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS";
     private static final int REQ_GET_INSTALLED_APPS = 1001;
-    private static final long SEARCH_ANIM_DURATION_MS = 320L;
+    private static final long SEARCH_ANIM_DURATION_MS = 200L;
 
     private SharedPreferences prefs;
     private boolean xposedActive;
@@ -74,6 +74,7 @@ public final class MainActivity extends Activity {
     private boolean searchOverlayOpen = false;
     private boolean animatingSearch = false;
     private float savedSearchDeltaY = 0f;
+    private int cancelSlotWidth = 0;
     private ValueAnimator searchAnimator;
     private String searchQuery = "";
 
@@ -242,16 +243,38 @@ public final class MainActivity extends Activity {
 
     // ==================== Smooth Linear Hero Search Transition ====================
 
+    private void ensureCancelSlotWidth() {
+        if (cancelSlotWidth > 0) return;
+        searchCancelBtn.measure(
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        cancelSlotWidth = searchCancelBtn.getMeasuredWidth() + dp(8);
+    }
+
     private void applySearchTransitionProgress(float t) {
-        // Single synchronized timeline: t=0 at original trigger position, t=1 docked at top
+        // 1. Search bar glides linearly along exact original path (t=0 at home trigger -> t=1 at top)
         searchBarRow.setTranslationY(savedSearchDeltaY * (1f - t));
+
+        // 2. Cancel button smoothly slides in/out while search bar narrows/widens seamlessly
+        ensureCancelSlotWidth();
+        LinearLayout.LayoutParams cancelLp = (LinearLayout.LayoutParams) searchCancelBtn.getLayoutParams();
+        int targetRightMargin = -Math.round(cancelSlotWidth * (1f - t));
+        if (cancelLp.rightMargin != targetRightMargin) {
+            cancelLp.rightMargin = targetRightMargin;
+            searchCancelBtn.setLayoutParams(cancelLp);
+        }
+        searchCancelBtn.setAlpha(Math.max(0f, Math.min(1f, (t - 0.15f) / 0.85f)));
+
+        // 3. Backdrop and home list crossfade smoothly
         searchBackdrop.setAlpha(t);
-        searchCancelBtn.setAlpha(t);
+        homeListView.setAlpha(1f - 0.90f * t);
+
+        // 4. Staggered content fade (only visible after bar has cleared the list area -> zero overlap!)
+        float contentAlpha = Math.max(0f, Math.min(1f, (t - 0.55f) / 0.45f));
         View chips = searchColumn.getChildAt(1);
-        chips.setAlpha(t);
-        searchListView.setAlpha(t);
-        searchEmptyView.setAlpha(t);
-        homeListView.setAlpha(1f - 0.85f * t);
+        chips.setAlpha(contentAlpha);
+        searchListView.setAlpha(contentAlpha);
+        searchEmptyView.setAlpha(contentAlpha);
     }
 
     private void openSearchOverlay() {
@@ -586,6 +609,8 @@ public final class MainActivity extends Activity {
         searchBarRow = new LinearLayout(this);
         searchBarRow.setOrientation(LinearLayout.HORIZONTAL);
         searchBarRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchBarRow.setClipChildren(true);
+        searchBarRow.setClipToPadding(true);
 
         LinearLayout searchBar = new LinearLayout(this);
         searchBar.setOrientation(LinearLayout.HORIZONTAL);

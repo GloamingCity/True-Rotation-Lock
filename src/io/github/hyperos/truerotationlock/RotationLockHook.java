@@ -158,21 +158,35 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
 
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
+                if (param.args == null || param.args.length < 1 || !(param.args[0] instanceof Integer)) return;
                 if (!isDefaultDisplay(param.thisObject)) return;
-                int mode = getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE);
-                if (mode == USER_ROTATION_FREE) {
+                // Only clear if this call was explicitly unlocking (FREE) AND in-memory mode is now FREE.
+                // Never clear during a LOCKED call while in-memory mode is still asynchronously FREE!
+                int reqMode = (Integer) param.args[0];
+                int curMode = getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE);
+                if (reqMode == USER_ROTATION_FREE && curMode == USER_ROTATION_FREE) {
                     sManualLandscapePackages.clear();
                 }
             }
         });
 
-        // 2. Clear manual landscape states only AFTER mUserRotationMode has actually become FREE
+        // 2. Clear manual landscape states strictly on the LOCKED -> FREE transition in updateSettings()
         XposedBridge.hookAllMethods(drClass, "updateSettings", new XC_MethodHook() {
+            private final ThreadLocal<Integer> prevMode = new ThreadLocal<>();
+
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                if (!isDefaultDisplay(param.thisObject)) return;
+                prevMode.set(getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE));
+            }
+
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
+                Integer oldMode = prevMode.get();
+                prevMode.remove();
                 if (!isDefaultDisplay(param.thisObject)) return;
-                int mode = getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE);
-                if (mode == USER_ROTATION_FREE) {
+                int newMode = getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE);
+                if (oldMode != null && oldMode == USER_ROTATION_LOCKED && newMode == USER_ROTATION_FREE) {
                     sManualLandscapePackages.clear();
                 }
             }
