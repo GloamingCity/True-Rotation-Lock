@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">True Rotation Lock</string>
+    <string name="app_subtitle">为小米 HyperOS 补全方向锁定逻辑</string>
+    <string name="xposed_description">为小米 HyperOS 补全方向锁定逻辑：横屏状态进入后锁定不翻转 180°，普通应用支持就地锁横屏且不传染其他应用。</string>
+
+    <string name="status_active_title">模块已激活</string>
+    <string name="status_active_desc">配置实时生效，无需重启手机或目标应用（仅需在 LSPosed 勾选「系统框架」）</string>
+    <string name="status_inactive_title">模块未激活</string>
+    <string name="status_inactive_desc">请在 LSPosed 中启用本模块，仅勾选「系统框架 (android)」后重启系统</string>
+
+    <string name="section_core">核心控制</string>
+    <string name="pref_enable_title">启用方向锁定增强</string>
+    <string name="pref_enable_desc">开启系统方向锁定时，横屏应用进入瞬间顺应当前 90°/270° 姿态并立即锁死不翻转 180°；普通应用横屏时点方向锁定就地锁横屏且不传染其他应用。</string>
+
+    <string name="pref_all_sensor_title">同时接管全向与倒竖屏传感器应用</string>
+    <string name="pref_all_sensor_desc">默认仅接管横屏应用。开启后，支持四方向自由旋转或倒置竖屏的应用（如部分专业相机、水平仪、漫画/阅读器、小众全向视频播放器等）在方向锁定时也会被锁定；若个别应用不想受影响，可在下方黑名单排除。</string>
+
+    <string name="section_blacklist">排除黑名单</string>
+    <string name="section_blacklist_desc">勾选的应用将跳过本模块，100% 保持系统原版行为（例如希望看 B 站横屏时随时自由翻转 180°）。</string>
+    <string name="search_hint">搜索应用名称或包名…</string>
+    <string name="chip_show_system">显示系统应用</string>
+    <string name="chip_blacklist_count">已排除 %1$d 个</string>
+    <string name="loading_apps">正在加载应用列表…</string>
+    <string name="empty_apps">没有匹配的应用</string>
+    <string name="badge_excluded">已排除</string>
+    <string name="badge_system">系统</string>
+    <string name="version_footer">True Rotation Lock v%1$s · HyperOS 方向锁定补全</string>
+</resources>

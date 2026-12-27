@@ -1,0 +1,19 @@
+# Build artifacts & caches
+build/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+
+# Signing secrets (keep locally, never commit to Git)
+tools/*.jks
+tools/*.keystore
+tools/keystore.properties
+*.jks
+*.keystore
+
+# IDE files
+.idea/
+.vscode/
+*.iml

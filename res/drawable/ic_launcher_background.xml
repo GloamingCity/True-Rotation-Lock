@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:angle="135"
+                android:endColor="#FF0F40C9"
+                android:centerColor="#FF1B64FF"
+                android:startColor="#FF48A0FF"
+                android:type="linear" />
+        </aapt:attr>
+    </path>
+    <!-- Soft glass highlight orb in upper-left -->
+    <path
+        android:fillColor="#26FFFFFF"
+        android:pathData="M24,18m-34,0a34,34 0,1 1,68 0a34,34 0,1 1,-68 0" />
+    <!-- Subtle lower-right depth glow -->
+    <path
+        android:fillColor="#1C001C64"
+        android:pathData="M90,94m-32,0a32,32 0,1 1,64 0a32,32 0,1 1,-64 0" />
+</vector>
