@@ -17,8 +17,9 @@
     <string name="pref_all_sensor_desc">默认仅接管横屏应用。开启后，支持四方向自由旋转或倒置竖屏的应用（如部分专业相机、水平仪、漫画/阅读器、小众全向视频播放器等）在方向锁定时也会被锁定；若个别应用不想受影响，可在下方黑名单排除。推荐保持默认关闭状态。</string>
 
     <string name="section_blacklist">排除黑名单</string>
-    <string name="section_blacklist_desc">勾选的应用将跳过本模块，100% 保持系统原版行为（例如希望看 B 站横屏时随时自由翻转 180°）。</string>
+    <string name="section_blacklist_desc">勾选的应用将跳过本模块，100% 保持系统原版行为。</string>
     <string name="search_hint">搜索应用名称或包名…</string>
+    <string name="search_cancel">取消</string>
     <string name="chip_show_system">显示系统应用</string>
     <string name="chip_blacklist_count">已排除 %1$d 个</string>
     <string name="loading_apps">正在加载应用列表…</string>
