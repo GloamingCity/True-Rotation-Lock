@@ -1,5 +1,7 @@
 package io.github.hyperos.truerotationlock;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -28,6 +30,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.animation.PathInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.AbsListView;
@@ -54,34 +57,53 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final String PERM_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS";
     private static final int REQ_GET_INSTALLED_APPS = 1001;
+    private static final PathInterpolator FLUID_INTERP = new PathInterpolator(0.20f, 0.90f, 0.20f, 1.00f);
 
     private SharedPreferences prefs;
     private boolean xposedActive;
     private final Set<String> blacklist = new HashSet<>();
     private final List<AppEntry> allApps = new ArrayList<>();
-    private final List<AppEntry> filteredApps = new ArrayList<>();
+    private final List<AppEntry> homeApps = new ArrayList<>();
+    private final List<AppEntry> searchApps = new ArrayList<>();
 
     private boolean showSystemApps = false;
     private boolean appsLoaded = false;
     private boolean requestedPermOnce = false;
     private boolean lastPermGranted = false;
-    private boolean searchMode = false;
+    private boolean searchOverlayOpen = false;
+    private boolean animatingSearch = false;
     private String searchQuery = "";
+
+    private int sysTopInset = 0;
+    private int sysBottomInset = 0;
+    private int imeBottomInset = 0;
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final LruCache<String, Drawable> iconCache = new LruCache<>(160);
 
-    private LinearLayout mainColumn;
-    private LinearLayout topCardsContainer;
+    // Home full-page scrollable ListView (header cards + app list scroll seamlessly as one page)
+    private ListView homeListView;
+    private AppListAdapter homeAdapter;
     private LinearLayout permCardView;
+    private LinearLayout homeSearchTrigger;
+    private TextView homeCountChipView;
+    private TextView homeShowSystemChipView;
+    private TextView homeEmptyOrLoadingView;
+
+    // Animated Search Overlay (strictly outside ListView -> zero focus loss, smooth Hero slide-to-top)
+    private FrameLayout searchOverlay;
+    private View searchBackdrop;
+    private LinearLayout searchColumn;
+    private LinearLayout searchBarRow;
     private EditText searchInput;
     private TextView searchCancelBtn;
-    private TextView countChipView;
-    private TextView showSystemChipView;
-    private TextView emptyOrLoadingView;
-    private ListView listView;
-    private AppListAdapter adapter;
+    private TextView searchCountChipView;
+    private TextView searchShowSystemChipView;
+    private TextView searchEmptyView;
+    private ListView searchListView;
+    private AppListAdapter searchAdapter;
+
     private float density;
     private OnBackInvokedCallback backCallback;
 
@@ -124,86 +146,46 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // 2. Main vertical column:
-        //    [topCardsContainer] (auto-collapses cleanly when searching)
-        //    [search & filter bar] (OUTSIDE ListView -> never loses focus or cursor!)
-        //    [ListView weight=1] (pure app list, never steals EditText focus)
-        mainColumn = new LinearLayout(this);
-        mainColumn.setOrientation(LinearLayout.VERTICAL);
+        // 2. Full-page scrollable home ListView (no EditText inside -> smooth 120Hz whole-page scroll)
+        homeListView = new ListView(this);
+        homeListView.setDivider(null);
+        homeListView.setDividerHeight(dp(8));
+        homeListView.setSelector(android.R.color.transparent);
+        homeListView.setClipToPadding(false);
+        homeListView.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
+        homeListView.setVerticalScrollBarEnabled(false);
+        homeListView.addHeaderView(buildHomeHeaderView(), null, false);
+        homeListView.addFooterView(buildFooterView(), null, false);
 
-        topCardsContainer = buildTopCardsSection();
-        mainColumn.addView(topCardsContainer, matchWrap(0));
+        homeAdapter = new AppListAdapter(homeApps, false);
+        homeListView.setAdapter(homeAdapter);
+        root.addView(homeListView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Permission banner card (shown when MIUI GET_INSTALLED_APPS is denied)
-        permCardView = buildPermissionBanner();
-        permCardView.setVisibility(View.GONE);
-        LinearLayout.LayoutParams permLp = matchWrap(0);
-        permLp.bottomMargin = dp(10);
-        mainColumn.addView(permCardView, permLp);
-
-        // Search bar + filter chips (strictly outside ListView)
-        mainColumn.addView(buildSearchAndFilterSection(), matchWrap(0));
-
-        // Empty / loading indicator
-        emptyOrLoadingView = new TextView(this);
-        emptyOrLoadingView.setText(R.string.loading_apps);
-        emptyOrLoadingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        emptyOrLoadingView.setTextColor(getColor(R.color.text_tertiary));
-        emptyOrLoadingView.setGravity(Gravity.CENTER);
-        emptyOrLoadingView.setPadding(dp(16), dp(28), dp(16), dp(28));
-        mainColumn.addView(emptyOrLoadingView, matchWrap(0));
-
-        // App ListView (independent focus, smooth 120Hz scrolling)
-        listView = new ListView(this);
-        listView.setDivider(null);
-        listView.setDividerHeight(dp(8));
-        listView.setSelector(android.R.color.transparent);
-        listView.setClipToPadding(false);
-        listView.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
-        listView.setVerticalScrollBarEnabled(false);
-        listView.setFocusable(false);
-        listView.setFocusableInTouchMode(false);
-        listView.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        listView.addFooterView(buildFooterView(), null, false);
-        listView.setOnScrollListener(new AbsListView.OnScrollListener() {
-            @Override
-            public void onScrollStateChanged(AbsListView view, int scrollState) {
-                if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) {
-                    hideKeyboard();
-                }
-            }
-
-            @Override
-            public void onScroll(AbsListView view, int firstVisibleItem, int visibleItemCount, int totalItemCount) {}
-        });
-
-        adapter = new AppListAdapter();
-        listView.setAdapter(adapter);
-        mainColumn.addView(listView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        root.addView(mainColumn, new FrameLayout.LayoutParams(
+        // 3. Animated Search Overlay layer (hidden by default)
+        searchOverlay = buildSearchOverlay();
+        searchOverlay.setVisibility(View.GONE);
+        root.addView(searchOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
 
-        // Handle system bars, cutout AND IME keyboard insets properly in Android 17 edge-to-edge
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets sys = insets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
             android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
-            int side = dp(16);
-            int bottomPad = Math.max(sys.bottom, ime.bottom);
-            mainColumn.setPadding(side, sys.top + dp(10), side, bottomPad);
-            listView.setPadding(0, 0, 0, dp(16));
+            sysTopInset = sys.top;
+            sysBottomInset = sys.bottom;
+            imeBottomInset = ime.bottom;
+            applyAllInsets();
             return insets;
         });
 
-        // Register predictive back callback to exit search mode before exiting Activity
         backCallback = () -> {
-            if (searchMode) {
-                exitSearchMode();
+            if (searchOverlayOpen) {
+                closeSearchOverlay();
             } else {
                 finish();
             }
@@ -212,6 +194,13 @@ public final class MainActivity extends Activity {
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
 
         ensureAppListPermissionAndLoad(true);
+    }
+
+    private void applyAllInsets() {
+        int side = dp(16);
+        homeListView.setPadding(side, sysTopInset + dp(12), side, sysBottomInset + dp(24));
+        int searchBottom = Math.max(sysBottomInset, imeBottomInset);
+        searchColumn.setPadding(side, sysTopInset + dp(12), side, searchBottom);
     }
 
     @Override
@@ -247,25 +236,173 @@ public final class MainActivity extends Activity {
         ioExecutor.shutdownNow();
     }
 
-    private void enterSearchMode() {
-        if (!searchMode) {
-            searchMode = true;
-            topCardsContainer.setVisibility(View.GONE);
-            searchCancelBtn.setVisibility(View.VISIBLE);
-        }
-        searchInput.requestFocus();
-        showKeyboard(searchInput);
-    }
+    // ==================== Smooth Hero Search Transition ====================
 
-    private void exitSearchMode() {
-        searchMode = false;
+    private void openSearchOverlay() {
+        if (searchOverlayOpen || animatingSearch) return;
+        searchOverlayOpen = true;
+        animatingSearch = true;
+
+        int[] loc = new int[2];
+        homeSearchTrigger.getLocationInWindow(loc);
+        float startY = loc[1];
+        float targetY = sysTopInset + dp(12);
+        float deltaY = Math.max(0f, startY - targetY);
+
         searchQuery = "";
         searchInput.setText("");
+        rebuildSearchList();
+
+        searchOverlay.setVisibility(View.VISIBLE);
+        searchBackdrop.setAlpha(0f);
+        searchBarRow.setTranslationY(deltaY);
+        searchBarRow.setAlpha(0.85f);
+        searchCancelBtn.setAlpha(0f);
+        searchCancelBtn.setTranslationX(dp(20));
+
+        // Content below search bar fades and rises gently
+        View searchBody = searchColumn.getChildAt(1);
+        searchBody.setAlpha(0f);
+        searchBody.setTranslationY(Math.min(deltaY * 0.45f, dp(44)));
+        searchListView.setAlpha(0f);
+        searchListView.setTranslationY(Math.min(deltaY * 0.45f, dp(48)));
+        searchEmptyView.setAlpha(0f);
+
+        // Animate home list subtly receding into background
+        homeListView.animate()
+                .scaleX(0.965f)
+                .scaleY(0.965f)
+                .alpha(0.25f)
+                .setDuration(260L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchBackdrop.animate()
+                .alpha(1f)
+                .setDuration(260L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchBarRow.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(280L)
+                .setInterpolator(FLUID_INTERP)
+                .setListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        searchBarRow.animate().setListener(null);
+                        animatingSearch = false;
+                        searchInput.requestFocus();
+                        showKeyboard(searchInput);
+                    }
+                })
+                .start();
+
+        searchCancelBtn.animate()
+                .alpha(1f)
+                .translationX(0f)
+                .setStartDelay(60L)
+                .setDuration(220L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchBody.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setStartDelay(50L)
+                .setDuration(240L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchListView.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setStartDelay(70L)
+                .setDuration(240L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchEmptyView.animate()
+                .alpha(1f)
+                .setStartDelay(70L)
+                .setDuration(220L)
+                .start();
+    }
+
+    private void closeSearchOverlay() {
+        if (!searchOverlayOpen || animatingSearch) return;
+        animatingSearch = true;
+
         searchInput.clearFocus();
         hideKeyboard();
-        searchCancelBtn.setVisibility(View.GONE);
-        topCardsContainer.setVisibility(View.VISIBLE);
-        rebuildFilteredList();
+
+        int[] loc = new int[2];
+        homeSearchTrigger.getLocationInWindow(loc);
+        float returnY = loc[1];
+        float currentTopY = sysTopInset + dp(12);
+        float deltaY = Math.max(0f, returnY - currentTopY);
+
+        View searchBody = searchColumn.getChildAt(1);
+
+        homeListView.animate()
+                .scaleX(1f)
+                .scaleY(1f)
+                .alpha(1f)
+                .setDuration(230L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchBackdrop.animate()
+                .alpha(0f)
+                .setDuration(220L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchBody.animate()
+                .alpha(0f)
+                .translationY(dp(24))
+                .setDuration(160L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchListView.animate()
+                .alpha(0f)
+                .translationY(dp(28))
+                .setDuration(160L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchEmptyView.animate()
+                .alpha(0f)
+                .setDuration(140L)
+                .start();
+
+        searchCancelBtn.animate()
+                .alpha(0f)
+                .translationX(dp(18))
+                .setDuration(150L)
+                .setInterpolator(FLUID_INTERP)
+                .start();
+
+        searchBarRow.animate()
+                .translationY(deltaY)
+                .alpha(0f)
+                .setDuration(230L)
+                .setInterpolator(FLUID_INTERP)
+                .setListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        searchBarRow.animate().setListener(null);
+                        searchOverlay.setVisibility(View.GONE);
+                        searchOverlayOpen = false;
+                        animatingSearch = false;
+                        searchQuery = "";
+                        searchInput.setText("");
+                        rebuildHomeList();
+                    }
+                })
+                .start();
     }
 
     private void showKeyboard(View target) {
@@ -283,6 +420,8 @@ public final class MainActivity extends Activity {
             imm.hideSoftInputFromWindow(searchInput.getWindowToken(), 0);
         }
     }
+
+    // ==================== Permissions ====================
 
     private boolean isMiuiAppListPermissionDeclaredOnDevice() {
         try {
@@ -348,15 +487,18 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private LinearLayout buildTopCardsSection() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
+    // ==================== Home Full-Page Header ====================
 
-        // 1. Hero Liquid Glass card (compact & crisp)
+    private View buildHomeHeaderView() {
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setPadding(0, 0, 0, dp(4));
+
+        // 1. Hero Liquid Glass card
         LinearLayout heroCard = new LinearLayout(this);
         heroCard.setOrientation(LinearLayout.VERTICAL);
-        heroCard.setBackground(new LiquidGlassDrawable(this, 22f, true, false));
-        heroCard.setPadding(dp(18), dp(14), dp(18), dp(14));
+        heroCard.setBackground(new LiquidGlassDrawable(this, 24f, true, false));
+        heroCard.setPadding(dp(20), dp(18), dp(20), dp(18));
 
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -364,24 +506,24 @@ public final class MainActivity extends Activity {
 
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.mipmap.ic_launcher);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(44), dp(44));
-        logoLp.rightMargin = dp(12);
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        logoLp.rightMargin = dp(14);
         titleRow.addView(logo, logoLp);
 
         LinearLayout titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
         TextView appTitle = new TextView(this);
         appTitle.setText(R.string.app_name);
-        appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19.5f);
+        appTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20.5f);
         appTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         appTitle.setTextColor(getColor(R.color.text_primary));
         titleCol.addView(appTitle);
 
         TextView appSub = new TextView(this);
         appSub.setText(R.string.app_subtitle);
-        appSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        appSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
         appSub.setTextColor(getColor(R.color.text_secondary));
-        titleCol.addView(appSub, matchWrap(dp(1)));
+        titleCol.addView(appSub, matchWrap(dp(2)));
 
         titleRow.addView(titleCol, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -394,26 +536,26 @@ public final class MainActivity extends Activity {
                 ? R.color.status_active_text : R.color.status_inactive_text));
         statusPill.setBackgroundResource(xposedActive
                 ? R.drawable.bg_status_pill_active : R.drawable.bg_status_pill_inactive);
-        statusPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        statusPill.setPadding(dp(11), dp(4.5f), dp(11), dp(4.5f));
         titleRow.addView(statusPill);
 
         heroCard.addView(titleRow);
 
         TextView statusDesc = new TextView(this);
         statusDesc.setText(xposedActive ? R.string.status_active_desc : R.string.status_inactive_desc);
-        statusDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        statusDesc.setLineSpacing(dp(1), 1f);
+        statusDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        statusDesc.setLineSpacing(dp(2), 1f);
         statusDesc.setTextColor(getColor(R.color.text_secondary));
-        heroCard.addView(statusDesc, matchWrap(dp(8)));
+        heroCard.addView(statusDesc, matchWrap(dp(10)));
 
-        box.addView(heroCard, matchWrap(0));
+        header.addView(heroCard, matchWrap(0));
 
         // 2. Core control section
-        box.addView(buildSectionLabel(getString(R.string.section_core)), matchWrap(dp(14)));
+        header.addView(buildSectionLabel(getString(R.string.section_core)), matchWrap(dp(18)));
 
         LinearLayout coreCard = new LinearLayout(this);
         coreCard.setOrientation(LinearLayout.VERTICAL);
-        coreCard.setBackground(new LiquidGlassDrawable(this, 20f, false, false));
+        coreCard.setBackground(new LiquidGlassDrawable(this, 22f, false, false));
 
         coreCard.addView(buildSwitchRow(
                 getString(R.string.pref_enable_title),
@@ -425,8 +567,8 @@ public final class MainActivity extends Activity {
         divider.setBackgroundColor(getColor(R.color.glass_card_inner_divider));
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1) / 2));
-        divLp.leftMargin = dp(16);
-        divLp.rightMargin = dp(16);
+        divLp.leftMargin = dp(18);
+        divLp.rightMargin = dp(18);
         coreCard.addView(divider, divLp);
 
         coreCard.addView(buildSwitchRow(
@@ -435,48 +577,119 @@ public final class MainActivity extends Activity {
                 Prefs.isIncludeAllSensor(prefs),
                 checked -> Prefs.setIncludeAllSensor(prefs, checked)));
 
-        box.addView(coreCard, matchWrap(dp(6)));
+        header.addView(coreCard, matchWrap(dp(8)));
 
-        // 3. Blacklist section header + concise description
-        box.addView(buildSectionLabel(getString(R.string.section_blacklist)), matchWrap(dp(14)));
+        // 3. Blacklist section
+        header.addView(buildSectionLabel(getString(R.string.section_blacklist)), matchWrap(dp(18)));
 
         TextView blDesc = new TextView(this);
         blDesc.setText(R.string.section_blacklist_desc);
         blDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         blDesc.setTextColor(getColor(R.color.text_secondary));
-        blDesc.setPadding(dp(4), dp(3), dp(4), dp(8));
-        box.addView(blDesc, matchWrap(0));
+        blDesc.setPadding(dp(4), dp(4), dp(4), dp(10));
+        header.addView(blDesc, matchWrap(0));
 
-        return box;
-    }
+        permCardView = buildPermissionBanner();
+        permCardView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams permLp = matchWrap(0);
+        permLp.bottomMargin = dp(10);
+        header.addView(permCardView, permLp);
 
-    private LinearLayout buildSearchAndFilterSection() {
-        LinearLayout section = new LinearLayout(this);
-        section.setOrientation(LinearLayout.VERTICAL);
-
-        // Search bar row: [Liquid Glass search box] + [Cancel button in search mode]
-        LinearLayout searchOuterRow = new LinearLayout(this);
-        searchOuterRow.setOrientation(LinearLayout.HORIZONTAL);
-        searchOuterRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        LinearLayout searchBar = new LinearLayout(this);
-        searchBar.setOrientation(LinearLayout.HORIZONTAL);
-        searchBar.setGravity(Gravity.CENTER_VERTICAL);
-        searchBar.setBackground(new LiquidGlassDrawable(this, 16f, true, false));
-        searchBar.setPadding(dp(14), dp(2), dp(12), dp(2));
-        searchBar.setOnClickListener(v -> enterSearchMode());
+        // Read-only glass search trigger bar (no EditText inside ListView!)
+        homeSearchTrigger = new LinearLayout(this);
+        homeSearchTrigger.setOrientation(LinearLayout.HORIZONTAL);
+        homeSearchTrigger.setGravity(Gravity.CENTER_VERTICAL);
+        homeSearchTrigger.setBackground(makeGlassTriggerDrawable());
+        homeSearchTrigger.setPadding(dp(14), dp(12), dp(14), dp(12));
+        homeSearchTrigger.setClickable(true);
+        homeSearchTrigger.setOnClickListener(v -> openSearchOverlay());
 
         ImageView searchIcon = new ImageView(this);
         searchIcon.setImageResource(R.drawable.ic_search);
         LinearLayout.LayoutParams siLp = new LinearLayout.LayoutParams(dp(18), dp(18));
         siLp.rightMargin = dp(10);
-        searchBar.addView(searchIcon, siLp);
+        homeSearchTrigger.addView(searchIcon, siLp);
+
+        TextView fakeHint = new TextView(this);
+        fakeHint.setText(R.string.search_hint);
+        fakeHint.setTextColor(getColor(R.color.text_tertiary));
+        fakeHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        homeSearchTrigger.addView(fakeHint, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        header.addView(homeSearchTrigger, matchWrap(0));
+
+        // Chips row on Home
+        LinearLayout chipRow = new LinearLayout(this);
+        chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams chipRowLp = matchWrap(dp(10));
+        chipRowLp.bottomMargin = dp(10);
+
+        homeCountChipView = makeCountChip();
+        LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ccLp.rightMargin = dp(8);
+        chipRow.addView(homeCountChipView, ccLp);
+
+        homeShowSystemChipView = makeShowSystemChip();
+        chipRow.addView(homeShowSystemChipView);
+
+        header.addView(chipRow, chipRowLp);
+
+        homeEmptyOrLoadingView = new TextView(this);
+        homeEmptyOrLoadingView.setText(R.string.loading_apps);
+        homeEmptyOrLoadingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        homeEmptyOrLoadingView.setTextColor(getColor(R.color.text_tertiary));
+        homeEmptyOrLoadingView.setGravity(Gravity.CENTER);
+        homeEmptyOrLoadingView.setPadding(dp(16), dp(24), dp(16), dp(24));
+        header.addView(homeEmptyOrLoadingView, matchWrap(0));
+
+        return header;
+    }
+
+    // ==================== Search Overlay Layer ====================
+
+    private FrameLayout buildSearchOverlay() {
+        FrameLayout overlay = new FrameLayout(this);
+        overlay.setClickable(true);
+        overlay.setFocusable(true);
+
+        // Translucent frosted backdrop matching ambient glass theme
+        searchBackdrop = new AmbientGlassBackgroundView(this);
+        overlay.addView(searchBackdrop, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        searchColumn = new LinearLayout(this);
+        searchColumn.setOrientation(LinearLayout.VERTICAL);
+
+        // 1. Search bar + cancel button (strictly outside ListView)
+        searchBarRow = new LinearLayout(this);
+        searchBarRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchBarRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout searchBar = new LinearLayout(this);
+        searchBar.setOrientation(LinearLayout.HORIZONTAL);
+        searchBar.setGravity(Gravity.CENTER_VERTICAL);
+        searchBar.setBackground(new LiquidGlassDrawable(this, 16f, true, true));
+        searchBar.setPadding(dp(14), dp(2), dp(12), dp(2));
+        searchBar.setOnClickListener(v -> {
+            searchInput.requestFocus();
+            showKeyboard(searchInput);
+        });
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_search);
+        LinearLayout.LayoutParams siLp = new LinearLayout.LayoutParams(dp(18), dp(18));
+        siLp.rightMargin = dp(10);
+        searchBar.addView(icon, siLp);
 
         searchInput = new EditText(this);
         searchInput.setHint(R.string.search_hint);
         searchInput.setHintTextColor(getColor(R.color.text_tertiary));
         searchInput.setTextColor(getColor(R.color.text_primary));
-        searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         searchInput.setSingleLine(true);
         searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         searchInput.setFocusable(true);
@@ -484,12 +697,6 @@ public final class MainActivity extends Activity {
         searchInput.setCursorVisible(true);
         searchInput.setBackground(null);
         searchInput.setPadding(0, dp(10), 0, dp(10));
-        searchInput.setOnFocusChangeListener((v, hasFocus) -> {
-            if (hasFocus) {
-                enterSearchMode();
-            }
-        });
-        searchInput.setOnClickListener(v -> enterSearchMode());
         searchInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                 hideKeyboard();
@@ -504,7 +711,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onTextChanged(CharSequence s, int start, int before, int count) {
                 searchQuery = s == null ? "" : s.toString().trim().toLowerCase(Locale.ROOT);
-                rebuildFilteredList();
+                rebuildSearchList();
             }
 
             @Override
@@ -513,7 +720,7 @@ public final class MainActivity extends Activity {
         searchBar.addView(searchInput, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        searchOuterRow.addView(searchBar, new LinearLayout.LayoutParams(
+        searchBarRow.addView(searchBar, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         searchCancelBtn = new TextView(this);
@@ -523,51 +730,120 @@ public final class MainActivity extends Activity {
         searchCancelBtn.setTextColor(getColor(R.color.accent_blue));
         searchCancelBtn.setBackground(makeChipDrawable(false));
         searchCancelBtn.setPadding(dp(14), dp(10), dp(14), dp(10));
-        searchCancelBtn.setVisibility(View.GONE);
-        searchCancelBtn.setOnClickListener(v -> exitSearchMode());
+        searchCancelBtn.setOnClickListener(v -> closeSearchOverlay());
         LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cancelLp.leftMargin = dp(8);
-        searchOuterRow.addView(searchCancelBtn, cancelLp);
+        searchBarRow.addView(searchCancelBtn, cancelLp);
 
-        section.addView(searchOuterRow, matchWrap(0));
+        searchColumn.addView(searchBarRow, matchWrap(0));
 
-        // Chips row: Excluded count + Show system apps toggle
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        chipRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams chipRowLp = matchWrap(dp(8));
-        chipRowLp.bottomMargin = dp(8);
+        // 2. Chips row inside search overlay
+        LinearLayout searchChips = new LinearLayout(this);
+        searchChips.setOrientation(LinearLayout.HORIZONTAL);
+        searchChips.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams scLp = matchWrap(dp(10));
+        scLp.bottomMargin = dp(8);
 
-        countChipView = new TextView(this);
-        countChipView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        countChipView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        countChipView.setTextColor(getColor(R.color.accent_blue));
-        countChipView.setPadding(dp(12), dp(6), dp(12), dp(6));
-        countChipView.setBackground(makeChipDrawable(true));
-        LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(
+        searchCountChipView = makeCountChip();
+        LinearLayout.LayoutParams sccLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ccLp.rightMargin = dp(8);
-        chipRow.addView(countChipView, ccLp);
+        sccLp.rightMargin = dp(8);
+        searchChips.addView(searchCountChipView, sccLp);
 
-        showSystemChipView = new TextView(this);
-        showSystemChipView.setText(R.string.chip_show_system);
-        showSystemChipView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        showSystemChipView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        showSystemChipView.setPadding(dp(12), dp(6), dp(12), dp(6));
-        showSystemChipView.setOnClickListener(v -> {
-            showSystemApps = !showSystemApps;
-            updateShowSystemChipStyle();
-            rebuildFilteredList();
+        searchShowSystemChipView = makeShowSystemChip();
+        searchChips.addView(searchShowSystemChipView);
+        searchColumn.addView(searchChips, scLp);
+
+        // 3. Empty hint inside search overlay
+        searchEmptyView = new TextView(this);
+        searchEmptyView.setText(R.string.empty_apps);
+        searchEmptyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        searchEmptyView.setTextColor(getColor(R.color.text_tertiary));
+        searchEmptyView.setGravity(Gravity.CENTER);
+        searchEmptyView.setPadding(dp(16), dp(36), dp(16), dp(24));
+        searchEmptyView.setVisibility(View.GONE);
+        searchColumn.addView(searchEmptyView, matchWrap(0));
+
+        // 4. Dedicated search results ListView (never steals EditText focus)
+        searchListView = new ListView(this);
+        searchListView.setDivider(null);
+        searchListView.setDividerHeight(dp(8));
+        searchListView.setSelector(android.R.color.transparent);
+        searchListView.setClipToPadding(false);
+        searchListView.setPadding(0, 0, 0, dp(16));
+        searchListView.setVerticalScrollBarEnabled(false);
+        searchListView.setFocusable(false);
+        searchListView.setFocusableInTouchMode(false);
+        searchListView.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        searchListView.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(AbsListView view, int scrollState) {
+                if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) {
+                    hideKeyboard();
+                }
+            }
+
+            @Override
+            public void onScroll(AbsListView view, int firstVisibleItem, int visibleItemCount, int totalItemCount) {}
         });
-        updateShowSystemChipStyle();
-        chipRow.addView(showSystemChipView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        section.addView(chipRow, chipRowLp);
-        updateCountChip();
+        searchAdapter = new AppListAdapter(searchApps, true);
+        searchListView.setAdapter(searchAdapter);
+        searchColumn.addView(searchListView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        return section;
+        overlay.addView(searchColumn, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        updateCountChips();
+        updateShowSystemChips();
+        return overlay;
+    }
+
+    // ==================== Shared UI Helpers ====================
+
+    private TextView makeCountChip() {
+        TextView tv = new TextView(this);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tv.setTextColor(getColor(R.color.accent_blue));
+        tv.setPadding(dp(12), dp(6), dp(12), dp(6));
+        tv.setBackground(makeChipDrawable(true));
+        return tv;
+    }
+
+    private TextView makeShowSystemChip() {
+        TextView tv = new TextView(this);
+        tv.setText(R.string.chip_show_system);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tv.setPadding(dp(12), dp(6), dp(12), dp(6));
+        tv.setOnClickListener(v -> {
+            showSystemApps = !showSystemApps;
+            updateShowSystemChips();
+            rebuildHomeList();
+            if (searchOverlayOpen) {
+                rebuildSearchList();
+            }
+        });
+        return tv;
+    }
+
+    private void updateShowSystemChips() {
+        for (TextView tv : new TextView[]{homeShowSystemChipView, searchShowSystemChipView}) {
+            if (tv == null) continue;
+            tv.setBackground(makeChipDrawable(showSystemApps));
+            tv.setTextColor(getColor(showSystemApps
+                    ? R.color.accent_blue : R.color.text_secondary));
+        }
+    }
+
+    private void updateCountChips() {
+        String text = getString(R.string.chip_blacklist_count, blacklist.size());
+        if (homeCountChipView != null) homeCountChipView.setText(text);
+        if (searchCountChipView != null) searchCountChipView.setText(text);
     }
 
     private LinearLayout buildPermissionBanner() {
@@ -623,17 +899,17 @@ public final class MainActivity extends Activity {
         footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         footer.setTextColor(getColor(R.color.text_tertiary));
         footer.setGravity(Gravity.CENTER);
-        footer.setPadding(0, dp(16), 0, dp(6));
+        footer.setPadding(0, dp(20), 0, dp(8));
         return footer;
     }
 
     private TextView buildSectionLabel(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         tv.setTextColor(getColor(R.color.accent_blue));
-        tv.setPadding(dp(4), 0, dp(4), 0);
+        tv.setPadding(dp(6), 0, dp(6), 0);
         return tv;
     }
 
@@ -645,8 +921,8 @@ public final class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(12), dp(12), dp(12));
-        row.setBackground(makeRippleDrawable(dp(20)));
+        row.setPadding(dp(18), dp(15), dp(14), dp(15));
+        row.setBackground(makeRippleDrawable(dp(22)));
         row.setClickable(true);
         row.setFocusable(false);
 
@@ -655,21 +931,21 @@ public final class MainActivity extends Activity {
 
         TextView titleView = new TextView(this);
         titleView.setText(title);
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         titleView.setTextColor(getColor(R.color.text_primary));
         textCol.addView(titleView);
 
         TextView descView = new TextView(this);
         descView.setText(desc);
-        descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
-        descView.setLineSpacing(dp(1.5f), 1f);
+        descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        descView.setLineSpacing(dp(2), 1f);
         descView.setTextColor(getColor(R.color.text_secondary));
-        textCol.addView(descView, matchWrap(dp(3)));
+        textCol.addView(descView, matchWrap(dp(4)));
 
         LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        colLp.rightMargin = dp(8);
+        colLp.rightMargin = dp(10);
         row.addView(textCol, colLp);
 
         GlassSwitchView toggle = new GlassSwitchView(this);
@@ -681,16 +957,6 @@ public final class MainActivity extends Activity {
         return row;
     }
 
-    private void updateShowSystemChipStyle() {
-        showSystemChipView.setBackground(makeChipDrawable(showSystemApps));
-        showSystemChipView.setTextColor(getColor(showSystemApps
-                ? R.color.accent_blue : R.color.text_secondary));
-    }
-
-    private void updateCountChip() {
-        countChipView.setText(getString(R.string.chip_blacklist_count, blacklist.size()));
-    }
-
     private Drawable makeChipDrawable(boolean selected) {
         GradientDrawable gd = new GradientDrawable();
         gd.setShape(GradientDrawable.RECTANGLE);
@@ -698,6 +964,11 @@ public final class MainActivity extends Activity {
         gd.setColor(getColor(selected ? R.color.glass_chip_checked_fill : R.color.glass_chip_fill));
         gd.setStroke(dp(1), getColor(selected ? R.color.glass_chip_checked_stroke : R.color.glass_chip_stroke));
         return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple_color)), gd, null);
+    }
+
+    private Drawable makeGlassTriggerDrawable() {
+        Drawable glass = new LiquidGlassDrawable(this, 16f, false, false);
+        return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple_color)), glass, null);
     }
 
     private Drawable makeGlassRowDrawable(boolean excluded) {
@@ -713,6 +984,8 @@ public final class MainActivity extends Activity {
         return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple_color)), null, mask);
     }
 
+    // ==================== App Loading & Filtering ====================
+
     private void loadInstalledApps() {
         ioExecutor.execute(() -> {
             PackageManager pm = getPackageManager();
@@ -721,12 +994,9 @@ public final class MainActivity extends Activity {
             String selfPkg = getPackageName();
             for (ApplicationInfo ai : installed) {
                 if (selfPkg.equals(ai.packageName)) continue;
-                // Skip pure resource-only RRO overlay packages
                 if (ai.isResourceOverlay() && !blacklist.contains(ai.packageName)) {
                     continue;
                 }
-                // Any preinstalled system app (including updated system apps like Launcher/Gallery/Camera)
-                // is properly classified as a system app.
                 boolean isSys = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
                         || (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0;
                 CharSequence cs = pm.getApplicationLabel(ai);
@@ -742,29 +1012,31 @@ public final class MainActivity extends Activity {
                 } else {
                     updatePermissionBanner(hasAppListPermission());
                 }
-                rebuildFilteredList();
+                rebuildHomeList();
+                if (searchOverlayOpen) {
+                    rebuildSearchList();
+                }
             });
         });
     }
 
-    private void rebuildFilteredList() {
-        if (!appsLoaded) return;
-        filteredApps.clear();
+    private void populateFiltered(List<AppEntry> target, String query) {
+        target.clear();
         for (AppEntry entry : allApps) {
             boolean isExcluded = blacklist.contains(entry.packageName);
             if (!showSystemApps && entry.isSystem && !isExcluded) {
                 continue;
             }
-            if (!searchQuery.isEmpty()
-                    && !entry.labelLower.contains(searchQuery)
-                    && !entry.pkgLower.contains(searchQuery)) {
+            if (!query.isEmpty()
+                    && !entry.labelLower.contains(query)
+                    && !entry.pkgLower.contains(query)) {
                 continue;
             }
-            filteredApps.add(entry);
+            target.add(entry);
         }
 
         Collator collator = Collator.getInstance(Locale.CHINA);
-        Collections.sort(filteredApps, (a, b) -> {
+        Collections.sort(target, (a, b) -> {
             boolean ba = blacklist.contains(a.packageName);
             boolean bb = blacklist.contains(b.packageName);
             if (ba != bb) return ba ? -1 : 1;
@@ -772,14 +1044,25 @@ public final class MainActivity extends Activity {
             if (cmp != 0) return cmp;
             return a.packageName.compareTo(b.packageName);
         });
+    }
 
-        if (filteredApps.isEmpty()) {
-            emptyOrLoadingView.setText(R.string.empty_apps);
-            emptyOrLoadingView.setVisibility(View.VISIBLE);
+    private void rebuildHomeList() {
+        if (!appsLoaded) return;
+        populateFiltered(homeApps, "");
+        if (homeApps.isEmpty()) {
+            homeEmptyOrLoadingView.setText(R.string.empty_apps);
+            homeEmptyOrLoadingView.setVisibility(View.VISIBLE);
         } else {
-            emptyOrLoadingView.setVisibility(View.GONE);
+            homeEmptyOrLoadingView.setVisibility(View.GONE);
         }
-        adapter.notifyDataSetChanged();
+        homeAdapter.notifyDataSetChanged();
+    }
+
+    private void rebuildSearchList() {
+        if (!appsLoaded) return;
+        populateFiltered(searchApps, searchQuery);
+        searchEmptyView.setVisibility(searchApps.isEmpty() ? View.VISIBLE : View.GONE);
+        searchAdapter.notifyDataSetChanged();
     }
 
     private LinearLayout.LayoutParams matchWrap(int topMargin) {
@@ -793,7 +1076,17 @@ public final class MainActivity extends Activity {
         return Math.round(value * density);
     }
 
+    // ==================== Reusable App List Adapter ====================
+
     private final class AppListAdapter extends BaseAdapter {
+        private final List<AppEntry> data;
+        private final boolean isSearchList;
+
+        AppListAdapter(List<AppEntry> data, boolean isSearchList) {
+            this.data = data;
+            this.isSearchList = isSearchList;
+        }
+
         private final class ViewHolder {
             final LinearLayout container;
             final ImageView icon;
@@ -816,17 +1109,17 @@ public final class MainActivity extends Activity {
 
         @Override
         public int getCount() {
-            return filteredApps.size();
+            return data.size();
         }
 
         @Override
         public AppEntry getItem(int position) {
-            return filteredApps.get(position);
+            return data.get(position);
         }
 
         @Override
         public long getItemId(int position) {
-            return filteredApps.get(position).packageName.hashCode();
+            return data.get(position).packageName.hashCode();
         }
 
         @Override
@@ -896,7 +1189,7 @@ public final class MainActivity extends Activity {
                 vh = (ViewHolder) convertView.getTag();
             }
 
-            AppEntry entry = filteredApps.get(position);
+            AppEntry entry = data.get(position);
             boolean excluded = blacklist.contains(entry.packageName);
             vh.boundPkg = entry.packageName;
             vh.name.setText(entry.label);
@@ -946,8 +1239,14 @@ public final class MainActivity extends Activity {
                 }
                 Prefs.setBlacklist(prefs, blacklist);
                 vh.container.setBackground(makeGlassRowDrawable(nowExcluded));
-                updateCountChip();
-                mainHandler.postDelayed(MainActivity.this::rebuildFilteredList, 300L);
+                updateCountChips();
+                mainHandler.postDelayed(() -> {
+                    if (isSearchList) {
+                        rebuildSearchList();
+                    } else {
+                        rebuildHomeList();
+                    }
+                }, 300L);
             };
             vh.toggle.setOnCheckedChangeListener(onToggle);
             vh.container.setOnClickListener(v -> vh.toggle.toggleWithLiquidGlass());

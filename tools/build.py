@@ -327,6 +327,8 @@ def main() -> int:
             [
                 apksigner,
                 "sign",
+                "--min-sdk-version",
+                "24",
                 "--ks",
                 str(stage_ks),
                 "--ks-key-alias",
@@ -336,7 +338,7 @@ def main() -> int:
                 "--key-pass",
                 f"pass:{ks['keyPassword']}",
                 "--v1-signing-enabled",
-                "false",
+                "true",
                 "--v2-signing-enabled",
                 "true",
                 "--v3-signing-enabled",
