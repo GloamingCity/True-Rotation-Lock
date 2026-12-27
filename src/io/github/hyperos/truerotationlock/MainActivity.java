@@ -1,6 +1,7 @@
 package io.github.hyperos.truerotationlock;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
@@ -11,9 +12,11 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -43,6 +46,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
+    private static final String PERM_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS";
+    private static final int REQ_GET_INSTALLED_APPS = 1001;
 
     private SharedPreferences prefs;
     private boolean xposedActive;
@@ -52,6 +57,8 @@ public final class MainActivity extends Activity {
 
     private boolean showSystemApps = false;
     private boolean appsLoaded = false;
+    private boolean requestedPermOnce = false;
+    private boolean lastPermGranted = false;
     private String searchQuery = "";
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
@@ -62,6 +69,7 @@ public final class MainActivity extends Activity {
     private TextView countChipView;
     private TextView showSystemChipView;
     private TextView emptyOrLoadingView;
+    private LinearLayout permCardView;
     private ListView listView;
     private float density;
 
@@ -98,16 +106,16 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Ambient glass blurred mesh background
+        // Ambient blurred mesh glow background
         AmbientGlassBackgroundView bgView = new AmbientGlassBackgroundView(this);
         root.addView(bgView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Main smooth scrollable ListView with header & footer
+        // Smooth scrollable ListView with Liquid Glass cards
         listView = new ListView(this);
         listView.setDivider(null);
-        listView.setDividerHeight(dp(8));
+        listView.setDividerHeight(dp(9));
         listView.setSelector(android.R.color.transparent);
         listView.setClipToPadding(false);
         listView.setOverScrollMode(View.OVER_SCROLL_ALWAYS);
@@ -133,13 +141,84 @@ public final class MainActivity extends Activity {
             return insets;
         });
 
-        loadInstalledApps();
+        ensureAppListPermissionAndLoad(true);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        boolean nowGranted = hasAppListPermission();
+        if (nowGranted != lastPermGranted || (nowGranted && allApps.isEmpty())) {
+            ensureAppListPermissionAndLoad(false);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_GET_INSTALLED_APPS) {
+            boolean granted = (grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED)
+                    || hasAppListPermission();
+            lastPermGranted = granted;
+            updatePermissionBanner(granted);
+            loadInstalledApps();
+        }
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
         ioExecutor.shutdownNow();
+    }
+
+    private boolean isMiuiAppListPermissionDeclaredOnDevice() {
+        try {
+            getPackageManager().getPermissionInfo(PERM_GET_INSTALLED_APPS, 0);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean hasAppListPermission() {
+        if (!isMiuiAppListPermissionDeclaredOnDevice()) {
+            return true;
+        }
+        return checkSelfPermission(PERM_GET_INSTALLED_APPS) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void ensureAppListPermissionAndLoad(boolean allowAutoPrompt) {
+        boolean granted = hasAppListPermission();
+        lastPermGranted = granted;
+        updatePermissionBanner(granted);
+        if (!granted && allowAutoPrompt && !requestedPermOnce) {
+            requestedPermOnce = true;
+            requestPermissions(new String[]{PERM_GET_INSTALLED_APPS}, REQ_GET_INSTALLED_APPS);
+            return;
+        }
+        loadInstalledApps();
+    }
+
+    private void requestOrOpenPermissionSettings() {
+        if (shouldShowRequestPermissionRationale(PERM_GET_INSTALLED_APPS) || !requestedPermOnce) {
+            requestedPermOnce = true;
+            requestPermissions(new String[]{PERM_GET_INSTALLED_APPS}, REQ_GET_INSTALLED_APPS);
+        } else {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.fromParts("package", getPackageName(), null));
+                startActivity(intent);
+            } catch (Throwable ignored) {
+                requestPermissions(new String[]{PERM_GET_INSTALLED_APPS}, REQ_GET_INSTALLED_APPS);
+            }
+        }
+    }
+
+    private void updatePermissionBanner(boolean granted) {
+        if (permCardView != null) {
+            permCardView.setVisibility(granted ? View.GONE : View.VISIBLE);
+        }
     }
 
     private void configureEdgeToEdge() {
@@ -162,10 +241,10 @@ public final class MainActivity extends Activity {
         header.setOrientation(LinearLayout.VERTICAL);
         header.setPadding(0, 0, 0, dp(4));
 
-        // 1. Hero glass card (app icon + title + activation badge)
+        // 1. Hero Liquid Glass card (app icon + title + activation status pill)
         LinearLayout heroCard = new LinearLayout(this);
         heroCard.setOrientation(LinearLayout.VERTICAL);
-        heroCard.setBackgroundResource(R.drawable.bg_glass_card_elevated);
+        heroCard.setBackground(new LiquidGlassDrawable(this, 24f, true, false));
         heroCard.setPadding(dp(20), dp(18), dp(20), dp(18));
 
         LinearLayout titleRow = new LinearLayout(this);
@@ -232,22 +311,19 @@ public final class MainActivity extends Activity {
         heroCard.addView(statusBox, statusBoxLp);
         header.addView(heroCard, matchWrap(0));
 
-        // 2. Core control section label
+        // 2. Core control section
         header.addView(buildSectionLabel(getString(R.string.section_core)), matchWrap(dp(18)));
 
-        // Core glass card
         LinearLayout coreCard = new LinearLayout(this);
         coreCard.setOrientation(LinearLayout.VERTICAL);
-        coreCard.setBackgroundResource(R.drawable.bg_glass_card);
+        coreCard.setBackground(new LiquidGlassDrawable(this, 22f, false, false));
 
-        // Switch 1: Master enable
         coreCard.addView(buildSwitchRow(
                 getString(R.string.pref_enable_title),
                 getString(R.string.pref_enable_desc),
                 Prefs.isEnabled(prefs),
                 checked -> Prefs.setEnabled(prefs, checked)));
 
-        // Subtle inner divider
         View divider = new View(this);
         divider.setBackgroundColor(getColor(R.color.glass_card_inner_divider));
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
@@ -256,7 +332,6 @@ public final class MainActivity extends Activity {
         divLp.rightMargin = dp(18);
         coreCard.addView(divider, divLp);
 
-        // Switch 2: Include all-sensor / portrait-sensor apps
         coreCard.addView(buildSwitchRow(
                 getString(R.string.pref_all_sensor_title),
                 getString(R.string.pref_all_sensor_desc),
@@ -265,7 +340,7 @@ public final class MainActivity extends Activity {
 
         header.addView(coreCard, matchWrap(dp(8)));
 
-        // 3. Blacklist section header + description
+        // 3. Blacklist section
         header.addView(buildSectionLabel(getString(R.string.section_blacklist)), matchWrap(dp(18)));
 
         TextView blDesc = new TextView(this);
@@ -276,11 +351,18 @@ public final class MainActivity extends Activity {
         blDesc.setPadding(dp(4), dp(4), dp(4), dp(10));
         header.addView(blDesc, matchWrap(0));
 
-        // Glass search + filter bar
+        // Permission banner card (visible when HyperOS GET_INSTALLED_APPS is not granted)
+        permCardView = buildPermissionBanner();
+        permCardView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams permLp = matchWrap(0);
+        permLp.bottomMargin = dp(10);
+        header.addView(permCardView, permLp);
+
+        // Liquid glass search bar
         LinearLayout searchBar = new LinearLayout(this);
         searchBar.setOrientation(LinearLayout.HORIZONTAL);
         searchBar.setGravity(Gravity.CENTER_VERTICAL);
-        searchBar.setBackgroundResource(R.drawable.bg_glass_search);
+        searchBar.setBackground(new LiquidGlassDrawable(this, 16f, false, false));
         searchBar.setPadding(dp(14), dp(4), dp(14), dp(4));
 
         ImageView searchIcon = new ImageView(this);
@@ -315,7 +397,7 @@ public final class MainActivity extends Activity {
 
         header.addView(searchBar, matchWrap(0));
 
-        // Chips row: Excluded count + Show system apps toggle
+        // Chips row
         LinearLayout chipRow = new LinearLayout(this);
         chipRow.setOrientation(LinearLayout.HORIZONTAL);
         chipRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -350,7 +432,6 @@ public final class MainActivity extends Activity {
         header.addView(chipRow, chipRowLp);
         updateCountChip();
 
-        // Loading / Empty status hint
         emptyOrLoadingView = new TextView(this);
         emptyOrLoadingView.setText(R.string.loading_apps);
         emptyOrLoadingView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
@@ -360,6 +441,48 @@ public final class MainActivity extends Activity {
         header.addView(emptyOrLoadingView, matchWrap(0));
 
         return header;
+    }
+
+    private LinearLayout buildPermissionBanner() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setBackground(new LiquidGlassDrawable(this, 20f, true, true));
+        card.setPadding(dp(16), dp(14), dp(16), dp(14));
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(this);
+        title.setText(R.string.perm_applist_title);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        title.setTextColor(getColor(R.color.text_primary));
+        col.addView(title);
+
+        TextView desc = new TextView(this);
+        desc.setText(R.string.perm_applist_desc);
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+        desc.setLineSpacing(dp(2), 1f);
+        desc.setTextColor(getColor(R.color.text_secondary));
+        LinearLayout.LayoutParams dlp = matchWrap(dp(3));
+        col.addView(desc, dlp);
+
+        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        colLp.rightMargin = dp(12);
+        card.addView(col, colLp);
+
+        TextView btn = new TextView(this);
+        btn.setText(R.string.perm_applist_btn);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btn.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        btn.setTextColor(getColor(R.color.accent_blue));
+        btn.setBackground(makeChipDrawable(true));
+        btn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        btn.setOnClickListener(v -> requestOrOpenPermissionSettings());
+        card.addView(btn);
+
+        return card;
     }
 
     private View buildFooterView() {
@@ -396,7 +519,7 @@ public final class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(18), dp(16), dp(18), dp(16));
+        row.setPadding(dp(18), dp(16), dp(14), dp(16));
         row.setBackground(makeRippleDrawable(dp(22)));
         row.setClickable(true);
         row.setFocusable(true);
@@ -416,25 +539,20 @@ public final class MainActivity extends Activity {
         descView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
         descView.setLineSpacing(dp(2), 1f);
         descView.setTextColor(getColor(R.color.text_secondary));
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlp.topMargin = dp(4);
+        LinearLayout.LayoutParams dlp = matchWrap(dp(4));
         textCol.addView(descView, dlp);
 
         LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        colLp.rightMargin = dp(14);
+        colLp.rightMargin = dp(10);
         row.addView(textCol, colLp);
 
         GlassSwitchView toggle = new GlassSwitchView(this);
         toggle.setChecked(initialValue, false);
+        toggle.setOnCheckedChangeListener((v, isChecked) -> listener.onToggled(isChecked));
         row.addView(toggle);
 
-        row.setOnClickListener(v -> {
-            boolean next = !toggle.isChecked();
-            toggle.setChecked(next, true);
-            listener.onToggled(next);
-        });
+        row.setOnClickListener(v -> toggle.toggleWithLiquidGlass());
         return row;
     }
 
@@ -458,12 +576,8 @@ public final class MainActivity extends Activity {
     }
 
     private Drawable makeGlassRowDrawable(boolean excluded) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setShape(GradientDrawable.RECTANGLE);
-        gd.setCornerRadius(dp(18));
-        gd.setColor(getColor(excluded ? R.color.glass_card_elevated_fill : R.color.glass_card_fill));
-        gd.setStroke(dp(1), getColor(excluded ? R.color.glass_chip_checked_stroke : R.color.glass_card_stroke));
-        return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple_color)), gd, null);
+        Drawable glass = new LiquidGlassDrawable(this, 18f, excluded, excluded);
+        return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple_color)), glass, null);
     }
 
     private Drawable makeRippleDrawable(int radiusPx) {
@@ -484,7 +598,6 @@ public final class MainActivity extends Activity {
                 if (selfPkg.equals(ai.packageName)) continue;
                 boolean isSys = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0
                         && (ai.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
-                // Skip pure overlay/non-launchable system clutter unless it has a launcher or is user app
                 if (isSys && pm.getLaunchIntentForPackage(ai.packageName) == null
                         && !blacklist.contains(ai.packageName)) {
                     continue;
@@ -497,6 +610,12 @@ public final class MainActivity extends Activity {
                 allApps.clear();
                 allApps.addAll(loaded);
                 appsLoaded = true;
+                // If MIUI silently blocked app list and returned almost nothing, show permission banner
+                if (loaded.size() <= 1 && isMiuiAppListPermissionDeclaredOnDevice()) {
+                    updatePermissionBanner(false);
+                } else {
+                    updatePermissionBanner(hasAppListPermission());
+                }
                 rebuildFilteredList();
             });
         });
@@ -591,7 +710,7 @@ public final class MainActivity extends Activity {
                 LinearLayout row = new LinearLayout(MainActivity.this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(dp(14), dp(12), dp(14), dp(12));
+                row.setPadding(dp(14), dp(11), dp(10), dp(11));
 
                 ImageView icon = new ImageView(MainActivity.this);
                 LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(40), dp(40));
@@ -634,14 +753,12 @@ public final class MainActivity extends Activity {
                 pkg.setTextColor(getColor(R.color.text_tertiary));
                 pkg.setSingleLine(true);
                 pkg.setEllipsize(TextUtils.TruncateAt.END);
-                LinearLayout.LayoutParams pkgLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                pkgLp.topMargin = dp(2);
+                LinearLayout.LayoutParams pkgLp = matchWrap(dp(2));
                 infoCol.addView(pkg, pkgLp);
 
                 LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                colLp.rightMargin = dp(10);
+                colLp.rightMargin = dp(6);
                 row.addView(infoCol, colLp);
 
                 GlassSwitchView toggle = new GlassSwitchView(MainActivity.this);
@@ -660,6 +777,7 @@ public final class MainActivity extends Activity {
             vh.name.setText(entry.label);
             vh.pkg.setText(entry.packageName);
             vh.container.setBackground(makeGlassRowDrawable(excluded));
+            vh.toggle.setOnCheckedChangeListener(null);
             vh.toggle.setChecked(excluded, false);
 
             if (excluded) {
@@ -695,20 +813,19 @@ public final class MainActivity extends Activity {
                 });
             }
 
-            vh.container.setOnClickListener(v -> {
-                boolean nowExcluded = !blacklist.contains(entry.packageName);
+            GlassSwitchView.OnCheckedChangeListener onToggle = (sw, nowExcluded) -> {
                 if (nowExcluded) {
                     blacklist.add(entry.packageName);
                 } else {
                     blacklist.remove(entry.packageName);
                 }
                 Prefs.setBlacklist(prefs, blacklist);
-                vh.toggle.setChecked(nowExcluded, true);
                 vh.container.setBackground(makeGlassRowDrawable(nowExcluded));
                 updateCountChip();
-                // Keep UI responsive, re-sort gently after switch animation finishes
-                mainHandler.postDelayed(MainActivity.this::rebuildFilteredList, 220L);
-            });
+                mainHandler.postDelayed(MainActivity.this::rebuildFilteredList, 300L);
+            };
+            vh.toggle.setOnCheckedChangeListener(onToggle);
+            vh.container.setOnClickListener(v -> vh.toggle.toggleWithLiquidGlass());
 
             return convertView;
         }

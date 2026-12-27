@@ -1,41 +1,52 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- FlClash-inspired Dark Glassmorphism Palette -->
-    <color name="bg_base">#090D16</color>
-    <color name="glow_primary">#4A2563EB</color>
-    <color name="glow_secondary">#3A0EA5E9</color>
-    <color name="glow_accent">#337C3AED</color>
+    <!-- FlClash / iOS 26-inspired Dark Liquid Glass Palette -->
+    <color name="bg_base">#070B14</color>
+    <color name="glow_primary">#662563EB</color>
+    <color name="glow_secondary">#5006B6D4</color>
+    <color name="glow_accent">#4A7C3AED</color>
 
-    <color name="glass_card_fill">#8A161F30</color>
-    <color name="glass_card_elevated_fill">#A61B263B</color>
-    <color name="glass_card_stroke">#26FFFFFF</color>
-    <color name="glass_card_inner_divider">#1AFFFFFF</color>
+    <color name="glass_fill_top">#6822304A</color>
+    <color name="glass_fill_bottom">#4A111A2B</color>
+    <color name="glass_elevated_top">#85263754</color>
+    <color name="glass_elevated_bottom">#64141F33</color>
+    <color name="glass_rim_highlight">#52FFFFFF</color>
+    <color name="glass_rim_mid">#1CFFFFFF</color>
+    <color name="glass_rim_shadow">#0DFFFFFF</color>
+    <color name="glass_card_inner_divider">#1FFFFFFF</color>
 
-    <color name="glass_input_fill">#78141D2E</color>
-    <color name="glass_input_stroke">#24FFFFFF</color>
+    <color name="glass_card_fill">#78161F30</color>
+    <color name="glass_card_elevated_fill">#961B263B</color>
+    <color name="glass_card_stroke">#30FFFFFF</color>
+    <color name="glass_input_fill">#6C141F33</color>
+    <color name="glass_input_stroke">#33FFFFFF</color>
 
-    <color name="glass_chip_fill">#70182235</color>
+    <color name="glass_chip_fill">#6618243A</color>
     <color name="glass_chip_checked_fill">#443B82F6</color>
-    <color name="glass_chip_stroke">#26FFFFFF</color>
-    <color name="glass_chip_checked_stroke">#8060A5FA</color>
+    <color name="glass_chip_stroke">#30FFFFFF</color>
+    <color name="glass_chip_checked_stroke">#8A60A5FA</color>
 
     <color name="text_primary">#FFF1F5F9</color>
-    <color name="text_secondary">#FF94A3B8</color>
-    <color name="text_tertiary">#FF64748B</color>
+    <color name="text_secondary">#FFA0B0C8</color>
+    <color name="text_tertiary">#FF6A7A94</color>
 
     <color name="accent_blue">#FF60A5FA</color>
-    <color name="accent_blue_soft">#2E3B82F6</color>
+    <color name="accent_blue_soft">#333B82F6</color>
 
-    <color name="status_active_fill">#2E22C55E</color>
-    <color name="status_active_stroke">#554ADE80</color>
+    <color name="status_active_fill">#3022C55E</color>
+    <color name="status_active_stroke">#664ADE80</color>
     <color name="status_active_text">#FF4ADE80</color>
 
-    <color name="status_inactive_fill">#2EEF4444</color>
-    <color name="status_inactive_stroke">#55F87171</color>
+    <color name="status_inactive_fill">#30EF4444</color>
+    <color name="status_inactive_stroke">#66F87171</color>
     <color name="status_inactive_text">#FFF87171</color>
 
-    <color name="switch_track_off">#44475569</color>
-    <color name="switch_track_on">#FF3B82F6</color>
-    <color name="switch_thumb">#FFF8FAFC</color>
+    <!-- Liquid Glass Switch -->
+    <color name="switch_track_off_top">#552D3B54</color>
+    <color name="switch_track_off_bottom">#44192336</color>
+    <color name="switch_track_on_top">#FF4C91FF</color>
+    <color name="switch_track_on_bottom">#FF2563EB</color>
+    <color name="switch_thumb_solid">#FFF8FAFC</color>
+    <color name="switch_lens_tint">#2EFFFFFF</color>
     <color name="ripple_color">#2E60A5FA</color>
 </resources>
