@@ -2,6 +2,7 @@ package io.github.hyperos.truerotationlock;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -30,7 +31,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
-import android.view.animation.PathInterpolator;
+import android.view.animation.LinearInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.AbsListView;
@@ -57,7 +58,7 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final String PERM_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS";
     private static final int REQ_GET_INSTALLED_APPS = 1001;
-    private static final PathInterpolator FLUID_INTERP = new PathInterpolator(0.20f, 0.90f, 0.20f, 1.00f);
+    private static final long SEARCH_ANIM_DURATION_MS = 320L;
 
     private SharedPreferences prefs;
     private boolean xposedActive;
@@ -72,6 +73,8 @@ public final class MainActivity extends Activity {
     private boolean lastPermGranted = false;
     private boolean searchOverlayOpen = false;
     private boolean animatingSearch = false;
+    private float savedSearchDeltaY = 0f;
+    private ValueAnimator searchAnimator;
     private String searchQuery = "";
 
     private int sysTopInset = 0;
@@ -197,6 +200,7 @@ public final class MainActivity extends Activity {
     }
 
     private void applyAllInsets() {
+        if (animatingSearch) return;
         int side = dp(16);
         homeListView.setPadding(side, sysTopInset + dp(12), side, sysBottomInset + dp(24));
         int searchBottom = Math.max(sysBottomInset, imeBottomInset);
@@ -236,7 +240,19 @@ public final class MainActivity extends Activity {
         ioExecutor.shutdownNow();
     }
 
-    // ==================== Smooth Hero Search Transition ====================
+    // ==================== Smooth Linear Hero Search Transition ====================
+
+    private void applySearchTransitionProgress(float t) {
+        // Single synchronized timeline: t=0 at original trigger position, t=1 docked at top
+        searchBarRow.setTranslationY(savedSearchDeltaY * (1f - t));
+        searchBackdrop.setAlpha(t);
+        searchCancelBtn.setAlpha(t);
+        View chips = searchColumn.getChildAt(1);
+        chips.setAlpha(t);
+        searchListView.setAlpha(t);
+        searchEmptyView.setAlpha(t);
+        homeListView.setAlpha(1f - 0.85f * t);
+    }
 
     private void openSearchOverlay() {
         if (searchOverlayOpen || animatingSearch) return;
@@ -247,87 +263,33 @@ public final class MainActivity extends Activity {
         homeSearchTrigger.getLocationInWindow(loc);
         float startY = loc[1];
         float targetY = sysTopInset + dp(12);
-        float deltaY = Math.max(0f, startY - targetY);
+        savedSearchDeltaY = Math.max(0f, startY - targetY);
 
         searchQuery = "";
         searchInput.setText("");
         rebuildSearchList();
 
+        // Hide original trigger during handoff so it looks like one single bar gliding up
+        homeSearchTrigger.setVisibility(View.INVISIBLE);
         searchOverlay.setVisibility(View.VISIBLE);
-        searchBackdrop.setAlpha(0f);
-        searchBarRow.setTranslationY(deltaY);
-        searchBarRow.setAlpha(0.85f);
-        searchCancelBtn.setAlpha(0f);
-        searchCancelBtn.setTranslationX(dp(20));
+        applySearchTransitionProgress(0f);
 
-        // Content below search bar fades and rises gently
-        View searchBody = searchColumn.getChildAt(1);
-        searchBody.setAlpha(0f);
-        searchBody.setTranslationY(Math.min(deltaY * 0.45f, dp(44)));
-        searchListView.setAlpha(0f);
-        searchListView.setTranslationY(Math.min(deltaY * 0.45f, dp(48)));
-        searchEmptyView.setAlpha(0f);
-
-        // Animate home list subtly receding into background
-        homeListView.animate()
-                .scaleX(0.965f)
-                .scaleY(0.965f)
-                .alpha(0.25f)
-                .setDuration(260L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchBackdrop.animate()
-                .alpha(1f)
-                .setDuration(260L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchBarRow.animate()
-                .translationY(0f)
-                .alpha(1f)
-                .setDuration(280L)
-                .setInterpolator(FLUID_INTERP)
-                .setListener(new AnimatorListenerAdapter() {
-                    @Override
-                    public void onAnimationEnd(Animator animation) {
-                        searchBarRow.animate().setListener(null);
-                        animatingSearch = false;
-                        searchInput.requestFocus();
-                        showKeyboard(searchInput);
-                    }
-                })
-                .start();
-
-        searchCancelBtn.animate()
-                .alpha(1f)
-                .translationX(0f)
-                .setStartDelay(60L)
-                .setDuration(220L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchBody.animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setStartDelay(50L)
-                .setDuration(240L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchListView.animate()
-                .alpha(1f)
-                .translationY(0f)
-                .setStartDelay(70L)
-                .setDuration(240L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchEmptyView.animate()
-                .alpha(1f)
-                .setStartDelay(70L)
-                .setDuration(220L)
-                .start();
+        if (searchAnimator != null) searchAnimator.cancel();
+        searchAnimator = ValueAnimator.ofFloat(0f, 1f);
+        searchAnimator.setDuration(SEARCH_ANIM_DURATION_MS);
+        searchAnimator.setInterpolator(new LinearInterpolator());
+        searchAnimator.addUpdateListener(a -> applySearchTransitionProgress((float) a.getAnimatedValue()));
+        searchAnimator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                animatingSearch = false;
+                applyAllInsets();
+                applySearchTransitionProgress(1f);
+                searchInput.requestFocus();
+                showKeyboard(searchInput);
+            }
+        });
+        searchAnimator.start();
     }
 
     private void closeSearchOverlay() {
@@ -335,74 +297,30 @@ public final class MainActivity extends Activity {
         animatingSearch = true;
 
         searchInput.clearFocus();
+        // Hide keyboard cleanly before reversing, or immediately without touching top layout
         hideKeyboard();
 
-        int[] loc = new int[2];
-        homeSearchTrigger.getLocationInWindow(loc);
-        float returnY = loc[1];
-        float currentTopY = sysTopInset + dp(12);
-        float deltaY = Math.max(0f, returnY - currentTopY);
-
-        View searchBody = searchColumn.getChildAt(1);
-
-        homeListView.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .alpha(1f)
-                .setDuration(230L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchBackdrop.animate()
-                .alpha(0f)
-                .setDuration(220L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchBody.animate()
-                .alpha(0f)
-                .translationY(dp(24))
-                .setDuration(160L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchListView.animate()
-                .alpha(0f)
-                .translationY(dp(28))
-                .setDuration(160L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchEmptyView.animate()
-                .alpha(0f)
-                .setDuration(140L)
-                .start();
-
-        searchCancelBtn.animate()
-                .alpha(0f)
-                .translationX(dp(18))
-                .setDuration(150L)
-                .setInterpolator(FLUID_INTERP)
-                .start();
-
-        searchBarRow.animate()
-                .translationY(deltaY)
-                .alpha(0f)
-                .setDuration(230L)
-                .setInterpolator(FLUID_INTERP)
-                .setListener(new AnimatorListenerAdapter() {
-                    @Override
-                    public void onAnimationEnd(Animator animation) {
-                        searchBarRow.animate().setListener(null);
-                        searchOverlay.setVisibility(View.GONE);
-                        searchOverlayOpen = false;
-                        animatingSearch = false;
-                        searchQuery = "";
-                        searchInput.setText("");
-                        rebuildHomeList();
-                    }
-                })
-                .start();
+        if (searchAnimator != null) searchAnimator.cancel();
+        searchAnimator = ValueAnimator.ofFloat(1f, 0f);
+        searchAnimator.setDuration(SEARCH_ANIM_DURATION_MS);
+        searchAnimator.setInterpolator(new LinearInterpolator());
+        searchAnimator.addUpdateListener(a -> applySearchTransitionProgress((float) a.getAnimatedValue()));
+        searchAnimator.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                applySearchTransitionProgress(0f);
+                homeSearchTrigger.setVisibility(View.VISIBLE);
+                homeListView.setAlpha(1f);
+                searchOverlay.setVisibility(View.GONE);
+                searchOverlayOpen = false;
+                animatingSearch = false;
+                applyAllInsets();
+                searchQuery = "";
+                searchInput.setText("");
+                rebuildHomeList();
+            }
+        });
+        searchAnimator.start();
     }
 
     private void showKeyboard(View target) {

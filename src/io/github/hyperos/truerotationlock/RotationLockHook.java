@@ -125,11 +125,14 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
                 if (!isDefaultDisplay(param.thisObject)) return;
 
                 int mode = (Integer) param.args[0];
-                if (mode == USER_ROTATION_FREE) {
-                    sManualLandscapePackages.clear();
+                if (mode != USER_ROTATION_LOCKED) {
+                    // Do NOT clear sManualLandscapePackages here yet!
+                    // On HyperOS/Android, setUserRotation(FREE) writes Settings asynchronously
+                    // while mUserRotationMode in memory is still LOCKED for a few milliseconds.
+                    // Clearing early causes an intermediate rotationForOrientation() call to see
+                    // LOCKED + no manual entry -> flashes back to portrait before snapping back to landscape.
                     return;
                 }
-                if (mode != USER_ROTATION_LOCKED) return;
 
                 refreshPrefsIfNeeded();
                 if (!sEnabled) return;
@@ -152,9 +155,18 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
                 int portraitRot = getIntFieldSafe(param.thisObject, "mPortraitRotation", Surface.ROTATION_0);
                 param.args[1] = portraitRot;
             }
+
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (!isDefaultDisplay(param.thisObject)) return;
+                int mode = getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE);
+                if (mode == USER_ROTATION_FREE) {
+                    sManualLandscapePackages.clear();
+                }
+            }
         });
 
-        // 2. Also clear manual landscape states if rotation lock is disabled via Settings observer
+        // 2. Clear manual landscape states only AFTER mUserRotationMode has actually become FREE
         XposedBridge.hookAllMethods(drClass, "updateSettings", new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
