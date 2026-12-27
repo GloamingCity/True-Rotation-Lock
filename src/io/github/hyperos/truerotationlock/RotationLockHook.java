@@ -170,7 +170,7 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
             }
         });
 
-        // 2. Clear manual landscape states strictly on the LOCKED -> FREE transition in updateSettings()
+        // 2. Track LOCKED <-> FREE transitions in updateSettings()
         XposedBridge.hookAllMethods(drClass, "updateSettings", new XC_MethodHook() {
             private final ThreadLocal<Integer> prevMode = new ThreadLocal<>();
 
@@ -186,8 +186,30 @@ public final class RotationLockHook implements IXposedHookLoadPackage {
                 prevMode.remove();
                 if (!isDefaultDisplay(param.thisObject)) return;
                 int newMode = getIntFieldSafe(param.thisObject, "mUserRotationMode", USER_ROTATION_FREE);
-                if (oldMode != null && oldMode == USER_ROTATION_LOCKED && newMode == USER_ROTATION_FREE) {
+                if (oldMode == null || oldMode == newMode) return;
+
+                if (oldMode == USER_ROTATION_LOCKED && newMode == USER_ROTATION_FREE) {
                     sManualLandscapePackages.clear();
+                } else if (oldMode == USER_ROTATION_FREE && newMode == USER_ROTATION_LOCKED) {
+                    // Fallback capture if lock was toggled directly via Settings (bypassing setUserRotation)
+                    refreshPrefsIfNeeded();
+                    if (!sEnabled) return;
+                    int currentRot = getIntFieldSafe(param.thisObject, "mRotation", Surface.ROTATION_0);
+                    if (isLandscapeOrSeascape(param.thisObject, currentRot)) {
+                        Object ar = getForegroundFullscreenActivity(param.thisObject);
+                        String pkg = getPackageNameFromActivity(ar);
+                        if (pkg != null && !isHomeActivity(ar, pkg) && !sBlacklist.contains(pkg)) {
+                            int appOrient = getIntFieldSafe(param.thisObject, "mCurrentAppOrientation",
+                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                            if (isManuallyLockableOrientation(appOrient)) {
+                                sManualLandscapePackages.putIfAbsent(pkg, currentRot);
+                            }
+                        }
+                    }
+                    int portraitRot = getIntFieldSafe(param.thisObject, "mPortraitRotation", Surface.ROTATION_0);
+                    try {
+                        XposedHelpers.setIntField(param.thisObject, "mUserRotation", portraitRot);
+                    } catch (Throwable ignored) {}
                 }
             }
         });

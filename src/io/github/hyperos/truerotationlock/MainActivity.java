@@ -26,11 +26,13 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.LruCache;
 import android.util.TypedValue;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.view.animation.LinearInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -58,7 +60,7 @@ import java.util.concurrent.Executors;
 public final class MainActivity extends Activity {
     private static final String PERM_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS";
     private static final int REQ_GET_INSTALLED_APPS = 1001;
-    private static final long SEARCH_ANIM_DURATION_MS = 200L;
+    private static final long SEARCH_ANIM_DURATION_MS = 220L;
 
     private SharedPreferences prefs;
     private boolean xposedActive;
@@ -99,9 +101,12 @@ public final class MainActivity extends Activity {
     private FrameLayout searchOverlay;
     private View searchBackdrop;
     private LinearLayout searchColumn;
-    private LinearLayout searchBarRow;
+    private FrameLayout searchBarRow;
+    private LinearLayout searchBar;
+    private LiquidGlassDrawable searchBarDrawable;
     private EditText searchInput;
     private TextView searchCancelBtn;
+    private LinearLayout searchChipsRow;
     private TextView searchCountChipView;
     private TextView searchShowSystemChipView;
     private TextView searchEmptyView;
@@ -109,6 +114,7 @@ public final class MainActivity extends Activity {
     private AppListAdapter searchAdapter;
 
     private float density;
+    private float nativeRefreshRate = 120f;
     private OnBackInvokedCallback backCallback;
 
     private static final class AppEntry {
@@ -133,6 +139,7 @@ public final class MainActivity extends Activity {
         density = getResources().getDisplayMetrics().density;
 
         configureEdgeToEdge();
+        configureNativeRefreshRate();
 
         Prefs.Holder holder = Prefs.open(this);
         prefs = holder.prefs;
@@ -163,6 +170,7 @@ public final class MainActivity extends Activity {
 
         homeAdapter = new AppListAdapter(homeApps, false);
         homeListView.setAdapter(homeAdapter);
+        applyViewFrameRate(homeListView, View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
         root.addView(homeListView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
@@ -241,38 +249,74 @@ public final class MainActivity extends Activity {
         ioExecutor.shutdownNow();
     }
 
-    // ==================== Smooth Linear Hero Search Transition ====================
+    // ==================== Smooth Native-Refresh-Rate Linear Search Transition ====================
+
+    private void configureNativeRefreshRate() {
+        try {
+            Display display = getDisplay();
+            if (display != null && display.getMode() != null) {
+                float hz = display.getMode().getRefreshRate();
+                if (hz >= 60f) {
+                    nativeRefreshRate = hz;
+                }
+            }
+            getWindow().setFrameRateBoostOnTouchEnabled(true);
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.preferredRefreshRate = nativeRefreshRate;
+            getWindow().setAttributes(lp);
+        } catch (Throwable ignored) {}
+    }
+
+    private void applyViewFrameRate(View view, float frameRate) {
+        if (view == null) return;
+        try {
+            view.setRequestedFrameRate(frameRate);
+        } catch (Throwable ignored) {}
+    }
+
+    private void setSearchAnimationPerformanceMode(boolean active) {
+        float rate = active ? nativeRefreshRate : View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT;
+        int layer = active ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE;
+        applyViewFrameRate(searchOverlay, rate);
+        applyViewFrameRate(searchBarRow, rate);
+        applyViewFrameRate(searchCancelBtn, rate);
+        applyViewFrameRate(searchBackdrop, rate);
+        searchBackdrop.setLayerType(layer, null);
+        searchCancelBtn.setLayerType(layer, null);
+        searchChipsRow.setLayerType(layer, null);
+        searchListView.setLayerType(layer, null);
+        homeListView.setLayerType(layer, null);
+    }
 
     private void ensureCancelSlotWidth() {
         if (cancelSlotWidth > 0) return;
-        searchCancelBtn.measure(
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        cancelSlotWidth = searchCancelBtn.getMeasuredWidth() + dp(8);
+        int measured = searchCancelBtn.getWidth();
+        if (measured <= 0) {
+            searchCancelBtn.measure(
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            measured = searchCancelBtn.getMeasuredWidth();
+        }
+        cancelSlotWidth = measured + dp(8);
     }
 
     private void applySearchTransitionProgress(float t) {
-        // 1. Search bar glides linearly along exact original path (t=0 at home trigger -> t=1 at top)
+        // Pure GPU properties + zero-layout drawable inset -> zero requestLayout() per frame!
         searchBarRow.setTranslationY(savedSearchDeltaY * (1f - t));
 
-        // 2. Cancel button smoothly slides in/out while search bar narrows/widens seamlessly
+        // Search pill smoothly narrows while Cancel button glides in from the right edge
         ensureCancelSlotWidth();
-        LinearLayout.LayoutParams cancelLp = (LinearLayout.LayoutParams) searchCancelBtn.getLayoutParams();
-        int targetRightMargin = -Math.round(cancelSlotWidth * (1f - t));
-        if (cancelLp.rightMargin != targetRightMargin) {
-            cancelLp.rightMargin = targetRightMargin;
-            searchCancelBtn.setLayoutParams(cancelLp);
-        }
-        searchCancelBtn.setAlpha(Math.max(0f, Math.min(1f, (t - 0.15f) / 0.85f)));
+        searchBarDrawable.setRightInset(cancelSlotWidth * t);
+        searchCancelBtn.setTranslationX(cancelSlotWidth * (1f - t));
+        searchCancelBtn.setAlpha(t);
 
-        // 3. Backdrop and home list crossfade smoothly
+        // Backdrop and home list crossfade smoothly
         searchBackdrop.setAlpha(t);
         homeListView.setAlpha(1f - 0.90f * t);
 
-        // 4. Staggered content fade (only visible after bar has cleared the list area -> zero overlap!)
+        // Staggered content fade (only visible after bar has cleared the list area -> zero overlap!)
         float contentAlpha = Math.max(0f, Math.min(1f, (t - 0.55f) / 0.45f));
-        View chips = searchColumn.getChildAt(1);
-        chips.setAlpha(contentAlpha);
+        searchChipsRow.setAlpha(contentAlpha);
         searchListView.setAlpha(contentAlpha);
         searchEmptyView.setAlpha(contentAlpha);
     }
@@ -292,9 +336,13 @@ public final class MainActivity extends Activity {
         searchInput.setText("");
         rebuildSearchList();
 
-        // Hide original trigger during handoff so it looks like one single bar gliding up
+        ensureCancelSlotWidth();
+        // Reserve right text space once before animation starts so text never collides with Cancel
+        searchInput.setPadding(0, dp(10), cancelSlotWidth + dp(4), dp(10));
+
         homeSearchTrigger.setVisibility(View.INVISIBLE);
         searchOverlay.setVisibility(View.VISIBLE);
+        setSearchAnimationPerformanceMode(true);
         applySearchTransitionProgress(0f);
 
         if (searchAnimator != null) searchAnimator.cancel();
@@ -306,6 +354,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onAnimationEnd(Animator animation) {
                 animatingSearch = false;
+                setSearchAnimationPerformanceMode(false);
                 applyAllInsets();
                 applySearchTransitionProgress(1f);
                 searchInput.requestFocus();
@@ -320,8 +369,8 @@ public final class MainActivity extends Activity {
         animatingSearch = true;
 
         searchInput.clearFocus();
-        // Hide keyboard cleanly before reversing, or immediately without touching top layout
         hideKeyboard();
+        setSearchAnimationPerformanceMode(true);
 
         if (searchAnimator != null) searchAnimator.cancel();
         searchAnimator = ValueAnimator.ofFloat(1f, 0f);
@@ -332,6 +381,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onAnimationEnd(Animator animation) {
                 applySearchTransitionProgress(0f);
+                setSearchAnimationPerformanceMode(false);
                 homeSearchTrigger.setVisibility(View.VISIBLE);
                 homeListView.setAlpha(1f);
                 searchOverlay.setVisibility(View.GONE);
@@ -605,17 +655,16 @@ public final class MainActivity extends Activity {
         searchColumn = new LinearLayout(this);
         searchColumn.setOrientation(LinearLayout.VERTICAL);
 
-        // 1. Search bar + cancel button (strictly outside ListView)
-        searchBarRow = new LinearLayout(this);
-        searchBarRow.setOrientation(LinearLayout.HORIZONTAL);
-        searchBarRow.setGravity(Gravity.CENTER_VERTICAL);
+        // 1. Search bar + cancel button in fixed FrameLayout (zero requestLayout during animation!)
+        searchBarRow = new FrameLayout(this);
         searchBarRow.setClipChildren(true);
         searchBarRow.setClipToPadding(true);
 
-        LinearLayout searchBar = new LinearLayout(this);
+        searchBar = new LinearLayout(this);
         searchBar.setOrientation(LinearLayout.HORIZONTAL);
         searchBar.setGravity(Gravity.CENTER_VERTICAL);
-        searchBar.setBackground(new LiquidGlassDrawable(this, 16f, true, true));
+        searchBarDrawable = new LiquidGlassDrawable(this, 16f, true, true);
+        searchBar.setBackground(searchBarDrawable);
         searchBar.setPadding(dp(14), dp(2), dp(12), dp(2));
         searchBar.setOnClickListener(v -> {
             searchInput.requestFocus();
@@ -663,8 +712,8 @@ public final class MainActivity extends Activity {
         searchBar.addView(searchInput, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        searchBarRow.addView(searchBar, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        searchBarRow.addView(searchBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         searchCancelBtn = new TextView(this);
         searchCancelBtn.setText(R.string.search_cancel);
@@ -674,17 +723,18 @@ public final class MainActivity extends Activity {
         searchCancelBtn.setBackground(makeChipDrawable(false));
         searchCancelBtn.setPadding(dp(14), dp(10), dp(14), dp(10));
         searchCancelBtn.setOnClickListener(v -> closeSearchOverlay());
-        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cancelLp.leftMargin = dp(8);
+        FrameLayout.LayoutParams cancelLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.END | Gravity.CENTER_VERTICAL);
         searchBarRow.addView(searchCancelBtn, cancelLp);
 
         searchColumn.addView(searchBarRow, matchWrap(0));
 
         // 2. Chips row inside search overlay
-        LinearLayout searchChips = new LinearLayout(this);
-        searchChips.setOrientation(LinearLayout.HORIZONTAL);
-        searchChips.setGravity(Gravity.CENTER_VERTICAL);
+        searchChipsRow = new LinearLayout(this);
+        searchChipsRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchChipsRow.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams scLp = matchWrap(dp(10));
         scLp.bottomMargin = dp(8);
 
@@ -692,11 +742,11 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams sccLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sccLp.rightMargin = dp(8);
-        searchChips.addView(searchCountChipView, sccLp);
+        searchChipsRow.addView(searchCountChipView, sccLp);
 
         searchShowSystemChipView = makeShowSystemChip();
-        searchChips.addView(searchShowSystemChipView);
-        searchColumn.addView(searchChips, scLp);
+        searchChipsRow.addView(searchShowSystemChipView);
+        searchColumn.addView(searchChipsRow, scLp);
 
         // 3. Empty hint inside search overlay
         searchEmptyView = new TextView(this);
@@ -733,6 +783,7 @@ public final class MainActivity extends Activity {
 
         searchAdapter = new AppListAdapter(searchApps, true);
         searchListView.setAdapter(searchAdapter);
+        applyViewFrameRate(searchListView, View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
         searchColumn.addView(searchListView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 

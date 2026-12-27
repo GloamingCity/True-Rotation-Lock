@@ -90,6 +90,9 @@ public final class GlassSwitchView extends View {
 
         setClickable(true);
         setFocusable(false);
+        try {
+            setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
+        } catch (Throwable ignored) {}
     }
 
     public void setOnCheckedChangeListener(OnCheckedChangeListener listener) {

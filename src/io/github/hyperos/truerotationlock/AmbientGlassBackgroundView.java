@@ -1,26 +1,31 @@
 package io.github.hyperos.truerotationlock;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
-import android.graphics.RenderEffect;
+import android.graphics.Rect;
 import android.graphics.Shader;
 import android.view.View;
 
 /**
- * Ambient blurred mesh glow background inspired by FlClash glassmorphism.
- * Automatically adapts to system Light / Dark mode via DayNight color resources.
+ * Ambient soft mesh glow background inspired by FlClash glassmorphism.
+ * Pre-renders the ambient glow onto a lightweight downscaled bitmap once on size change
+ * (hardware bilinear upscaling yields buttery-smooth blur with near-zero GPU cost at 120Hz+).
  */
 public final class AmbientGlassBackgroundView extends View {
-    private final Paint orbPaint1 = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint orbPaint2 = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint orbPaint3 = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private static final int DOWNSCALE = 6;
 
-    private int baseColor;
-    private int glowPrimary;
-    private int glowSecondary;
-    private int glowAccent;
+    private final Paint bitmapPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Rect dstRect = new Rect();
+
+    private final int baseColor;
+    private final int glowPrimary;
+    private final int glowSecondary;
+    private final int glowAccent;
+
+    private Bitmap cachedBitmap;
 
     public AmbientGlassBackgroundView(Context context) {
         super(context);
@@ -28,45 +33,70 @@ public final class AmbientGlassBackgroundView extends View {
         glowPrimary = context.getColor(R.color.glow_primary);
         glowSecondary = context.getColor(R.color.glow_secondary);
         glowAccent = context.getColor(R.color.glow_accent);
-        setRenderEffect(RenderEffect.createBlurEffect(96f, 96f, Shader.TileMode.CLAMP));
     }
 
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         if (w <= 0 || h <= 0) return;
+        dstRect.set(0, 0, w, h);
+        rebuildCachedBitmap(w, h);
+    }
 
-        float r1 = Math.max(w, h) * 0.48f;
-        orbPaint1.setShader(new RadialGradient(
-                w * 0.14f, h * 0.08f, r1,
+    private void rebuildCachedBitmap(int viewW, int viewH) {
+        if (cachedBitmap != null && !cachedBitmap.isRecycled()) {
+            cachedBitmap.recycle();
+        }
+        int bw = Math.max(64, viewW / DOWNSCALE);
+        int bh = Math.max(64, viewH / DOWNSCALE);
+        cachedBitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+
+        Canvas c = new Canvas(cachedBitmap);
+        c.drawColor(baseColor);
+
+        float maxDim = Math.max(bw, bh);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
+
+        float r1 = maxDim * 0.52f;
+        p.setShader(new RadialGradient(
+                bw * 0.14f, bh * 0.08f, r1,
                 new int[]{glowPrimary, 0x00000000},
                 new float[]{0f, 1f},
                 Shader.TileMode.CLAMP));
+        c.drawCircle(bw * 0.14f, bh * 0.08f, r1, p);
 
-        float r2 = Math.max(w, h) * 0.44f;
-        orbPaint2.setShader(new RadialGradient(
-                w * 0.90f, h * 0.24f, r2,
+        float r2 = maxDim * 0.48f;
+        p.setShader(new RadialGradient(
+                bw * 0.90f, bh * 0.24f, r2,
                 new int[]{glowSecondary, 0x00000000},
                 new float[]{0f, 1f},
                 Shader.TileMode.CLAMP));
+        c.drawCircle(bw * 0.90f, bh * 0.24f, r2, p);
 
-        float r3 = Math.max(w, h) * 0.50f;
-        orbPaint3.setShader(new RadialGradient(
-                w * 0.42f, h * 0.88f, r3,
+        float r3 = maxDim * 0.54f;
+        p.setShader(new RadialGradient(
+                bw * 0.42f, bh * 0.88f, r3,
                 new int[]{glowAccent, 0x00000000},
                 new float[]{0f, 1f},
                 Shader.TileMode.CLAMP));
+        c.drawCircle(bw * 0.42f, bh * 0.88f, r3, p);
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
-        canvas.drawColor(baseColor);
-        int w = getWidth();
-        int h = getHeight();
-        if (w <= 0 || h <= 0) return;
-        float maxDim = Math.max(w, h);
-        canvas.drawCircle(w * 0.14f, h * 0.08f, maxDim * 0.48f, orbPaint1);
-        canvas.drawCircle(w * 0.90f, h * 0.24f, maxDim * 0.44f, orbPaint2);
-        canvas.drawCircle(w * 0.42f, h * 0.88f, maxDim * 0.50f, orbPaint3);
+        if (cachedBitmap != null && !cachedBitmap.isRecycled()) {
+            canvas.drawBitmap(cachedBitmap, null, dstRect, bitmapPaint);
+        } else {
+            canvas.drawColor(baseColor);
+        }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        if (cachedBitmap != null && !cachedBitmap.isRecycled()) {
+            cachedBitmap.recycle();
+            cachedBitmap = null;
+        }
     }
 }
